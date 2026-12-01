@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from crewline import branch_env, change_scope, coding_standards, defect_reports, diff_coverage, discover, evals_run, evidence, manifest, migration, regression, requirement_clarity, requirement_fit, robustness, test_integrity, traceability, usage
+from crewline import branch_env, change_scope, coding_standards, defect_reports, diff_coverage, discover, evals_run, evidence, integration, manifest, migration, regression, requirement_clarity, requirement_fit, robustness, test_integrity, traceability, usage
 
-READY = [{"gate": g, "status": "PASS"} for g in ("plan_readiness", "repo_ready")]
+READY = [{"gate": g, "status": "PASS"} for g in ("plan_readiness", "repo_ready", "dependencies_merged")]
 HUMAN = {"approver": "mohan", "reason": "r", "scope": "s", "timestamp": "2026-10-28T00:00:00Z"}
 
 
@@ -66,6 +66,20 @@ def write(tmp_path, d, name="task-manifest.json"):
 
 def ids(res):
     return {f.rule_id for f in res.findings}
+
+
+def bind(d):
+    """Stamp inputs_hash and checked_at_commit so a synthesized commit stamp matches this manifest."""
+    from crewline.freshness import BOUND, TREE, branch_head, digest
+    head = branch_head(d)
+    for g in d.get("gates") or []:
+        if g.get("status") != "PASS":
+            continue
+        if g.get("gate") in BOUND and not g.get("inputs_hash"):
+            g["inputs_hash"] = digest(d, g["gate"])
+        if g.get("gate") in TREE and head and not g.get("checked_at_commit"):
+            g["checked_at_commit"] = head
+    return d
 
 
 def specialist(tmp_path, state, agent="acceptance-reviewer"):
@@ -248,6 +262,7 @@ def test_commit_needs_a_system_suite_regression_record(tmp_path):
     gates = [{"gate": g, "status": "PASS"} for g in ["quality_gate", "full_regression", "secrets"] + manifest.load_template("bug-fix")["required_gates"]]
     d = doc(task_type="bug-fix", current_state="QUALITY_GATE", gates=gates, approvals=[{"action": "commit_pr", **HUMAN}],
             scope={"module": "m", "repositories": [{"name": "m", "path": str(repo)}], "approved_paths": ["web-ui/src/**"]})
+    bind(d)
     res = manifest.transition(write(tmp_path, d), "COMMIT_PR")
     assert res.status == "FAIL" and "REG-007" in ids(res)                       # the stamp alone
     regression_record(tmp_path, candidate="web-ui/coverage")                     # unit-suite regression only
@@ -272,6 +287,7 @@ def test_commit_needs_a_system_suite_regression_record(tmp_path):
     regression_record(tmp_path, candidate=ui, name="full-regression-ui.json", commit="")
     assert "REG-007" in ids(manifest.transition(write(tmp_path, d), "COMMIT_PR"))
     regression_record(tmp_path, candidate=ui, name="full-regression-ui.json")
+    bind(d)
     assert manifest.transition(write(tmp_path, d), "COMMIT_PR").status == "PASS"
     # stale: the code changed after the run (uncommitted), or the report changed
     (repo / "web-ui").mkdir(exist_ok=True)
@@ -432,6 +448,7 @@ def test_commit_needs_every_template_gate(tmp_path):
             g["status"] = "FAIL"
             break
     d["exceptions"] = [{"action": "gate_exception", "gate": "change_scope", **HUMAN}]
+    bind(d)
     assert manifest.transition(write(tmp_path, d), "COMMIT_PR").status == "PASS"   # ... with an attributed exception
     d["gates"][base.index("secrets")]["status"] = "FAIL"
     d["exceptions"].append({"action": "gate_exception", "gate": "secrets", **HUMAN})
@@ -996,6 +1013,7 @@ def test_sdet_required_in_code_flows(tmp_path):
     d["defects"][0]["status"] = "fixed"
     d["defects"][1].update(status="raised", bug="MOSIP-99999")
     d["exceptions"] = [{"action": "gate_exception", "gate": "system_tests", **HUMAN, "scope": "deferred to dev env 2026-11-02"}]
+    bind(d)
     assert manifest.transition(write(tmp_path, d), "COMMIT_PR").status == "PASS"
 
 
@@ -1655,3 +1673,140 @@ def test_done_needs_each_subtask_closed(tmp_path):
     assert "MAN-018" in ids(res) and "INJIVER-4" in res.to_text() and "INJIVER-3" not in res.to_text()
     subs[-1]["closure"] = {"status": "declined", "reason": "PR link is on the parent"}
     assert manifest.transition(write(tmp_path, d), "DONE").status == "PASS"
+
+
+# --- feature integration disposition and merged dependencies --------------------------------------
+def _svc_scope(svc, **extra):
+    repo = {"name": "svc", "path": str(svc), "role": "primary", "base_branch": "develop"}
+    repo.update(extra)
+    return {"module": "svc", "repositories": [repo], "approved_paths": ["src/main/java/x/**"]}
+
+
+def test_reuse_with_a_missing_file_fails(svc, tmp_path):
+    d = doc(scope=_svc_scope(svc), integration_dispositions=[{"kind": "reuse", "target": "src/main/java/x/Missing.java:f"}])
+    res = integration.disposition(write(tmp_path, d))
+    assert res.status == "FAIL" and "INT-003" in ids(res)
+
+
+def test_reuse_whose_symbol_is_not_in_the_file_fails(svc, tmp_path):
+    d = doc(scope=_svc_scope(svc), integration_dispositions=[{"kind": "reuse", "target": "src/main/java/x/Svc.java:notInFile"}])
+    res = integration.disposition(write(tmp_path, d))
+    assert res.status == "FAIL" and "INT-004" in ids(res)
+
+
+def test_build_with_an_empty_reason_fails(tmp_path):
+    d = doc(integration_dispositions=[{"kind": "build", "target": "", "reason": ""}])
+    assert "INT-005" in ids(integration.disposition(write(tmp_path, d)))
+
+
+def test_build_with_a_reason_and_an_empty_target_passes(tmp_path):
+    d = doc(integration_dispositions=[{"kind": "build", "target": "", "reason": "no existing helper covers this behaviour"}])
+    assert integration.disposition(write(tmp_path, d)).status == "PASS"
+
+
+def test_feature_disposition_list_that_is_empty_fails(tmp_path):
+    assert "INT-001" in ids(integration.disposition(write(tmp_path, doc(integration_dispositions=[]))))
+
+
+def test_documentation_task_is_not_failed_for_a_missing_disposition_list(tmp_path):
+    d = doc(task_type="documentation")
+    assert "integration_dispositions" not in d
+    assert integration.disposition(write(tmp_path, d)).status == "PASS"
+
+
+def test_dependency_sha_that_is_not_an_ancestor_of_the_base_fails(svc, tmp_path):
+    git(svc, "branch", "develop")
+    base = git(svc, "rev-parse", "HEAD").strip()
+    git(svc, "checkout", "-q", "-b", "side")
+    (svc / "src/main/java/x/Other.java").write_text("class Other {}\n")
+    side = commit_all(svc, "side")
+    git(svc, "checkout", "-q", "develop")
+    scope = _svc_scope(svc)
+    d = doc(hard_dependencies=[{"repo": str(svc), "sha": side, "merged": True}], scope=scope)
+    res = integration.dependencies(write(tmp_path, d))
+    assert res.status == "FAIL" and "HD-002" in ids(res)
+    d["hard_dependencies"] = [{"repo": str(svc), "sha": base}]
+    assert integration.dependencies(write(tmp_path, d, "on-base.json")).status == "PASS"
+
+
+def test_dependency_with_no_sha_fails(svc, tmp_path):
+    d = doc(hard_dependencies=[{"repo": str(svc), "merged": True}], scope=_svc_scope(svc))
+    assert "HD-001" in ids(integration.dependencies(write(tmp_path, d)))
+    d["hard_dependencies"] = [{"repo": str(svc), "sha": "https://github.com/mosip/commons/pull/9"}]
+    assert "HD-001" in ids(integration.dependencies(write(tmp_path, d, "url.json")))
+
+
+def test_empty_dependency_list_passes(tmp_path):
+    assert integration.dependencies(write(tmp_path, doc(hard_dependencies=[]))).status == "PASS"
+    assert integration.dependencies(write(tmp_path, doc(), "absent.json")).status == "PASS"
+
+
+def test_old_manifest_without_new_fields_passes_schema(tmp_path):
+    d = doc()
+    assert "integration_dispositions" not in d and "hard_dependencies" not in d
+    assert not manifest.schema_errors(d)
+    assert "MAN-001" not in ids(manifest.check(write(tmp_path, d)))
+
+
+def test_feature_design_waits_on_integration_disposition(tmp_path):
+    d = doc(current_state="IMPACT_ANALYSIS", gates=[{"gate": "requirement_clarity", "status": "PASS"},
+                                                    {"gate": "acceptance_readiness", "status": "PASS"}])
+    specialist(tmp_path, "IMPACT_ANALYSIS", "impact-analyst")
+    res = manifest.transition(write(tmp_path, d), "DESIGN")
+    assert res.status == "FAIL" and "integration_disposition" in res.to_text()
+    d["gates"].append({"gate": "integration_disposition", "status": "PASS"})
+    assert manifest.transition(write(tmp_path, d, "go.json"), "DESIGN").status == "PASS"
+
+
+def test_commit_rejects_a_bound_pass_after_the_inputs_change(tmp_path):
+    from crewline.freshness import digest
+    rows = [{"kind": "build", "target": "", "reason": "no existing helper"}]
+    d = doc(current_state="QUALITY_GATE", integration_dispositions=rows,
+            gates=[{"gate": "integration_disposition", "status": "PASS"}])
+    d["gates"][0]["inputs_hash"] = digest(d, "integration_disposition")
+    assert "MAN-020" not in ids(manifest.transition(write(tmp_path, d), "COMMIT_PR"))
+    d["integration_dispositions"][0]["reason"] = "rewritten after the stamp"
+    res = manifest.transition(write(tmp_path, d, "edited.json"), "COMMIT_PR")
+    assert "MAN-020" in ids(res) and "integration_disposition" in res.to_text()
+
+
+def test_commit_rejects_a_bound_pass_checked_at_another_commit(svc, tmp_path):
+    from crewline.freshness import digest
+    head = git(svc, "rev-parse", "HEAD").strip()
+    d = doc(current_state="QUALITY_GATE", scope=_svc_scope(svc), hard_dependencies=[],
+            gates=[{"gate": "dependencies_merged", "status": "PASS", "checked_at_commit": head}])
+    d["gates"][0]["inputs_hash"] = digest(d, "dependencies_merged")
+    assert "MAN-020" not in ids(manifest.transition(write(tmp_path, d), "COMMIT_PR"))
+    d["gates"][0]["checked_at_commit"] = "a" * 40
+    res = manifest.transition(write(tmp_path, d, "old.json"), "COMMIT_PR")
+    assert "MAN-020" in ids(res) and head[:8] in res.to_text()
+
+
+def test_commit_rejects_a_bound_pass_with_no_inputs_hash(tmp_path):
+    d = doc(current_state="QUALITY_GATE", gates=[{"gate": "dependencies_merged", "status": "PASS", "merged": True}])
+    assert "MAN-020" in ids(manifest.transition(write(tmp_path, d), "COMMIT_PR"))
+
+
+def test_commit_rejects_a_tree_gate_checked_at_another_commit(svc, tmp_path):
+    head = git(svc, "rev-parse", "HEAD").strip()
+    d = doc(current_state="QUALITY_GATE", scope=_svc_scope(svc),
+            gates=[{"gate": "secrets", "status": "PASS", "checked_at_commit": head},
+                   {"gate": "design_readiness", "status": "PASS", "checked_at_commit": "b" * 40}])
+    assert "MAN-020" not in ids(manifest.transition(write(tmp_path, d), "COMMIT_PR"))
+    d["gates"][0]["checked_at_commit"] = "c" * 40
+    res = manifest.transition(write(tmp_path, d, "old.json"), "COMMIT_PR")
+    stale = [f.message for f in res.findings if f.rule_id == "MAN-020"]
+    assert any("secrets" in m and head[:8] in m for m in stale)
+    assert not any("design_readiness" in m for m in stale)
+
+
+def test_commit_rejects_a_tree_gate_with_no_commit(svc, tmp_path):
+    d = doc(current_state="QUALITY_GATE", scope=_svc_scope(svc),
+            gates=[{"gate": "change_scope", "status": "PASS"}])
+    res = manifest.transition(write(tmp_path, d), "COMMIT_PR")
+    assert any(f.rule_id == "MAN-020" and "change_scope" in f.message for f in res.findings)
+
+
+def test_tree_gate_without_a_checkout_is_not_a_stale_pass(tmp_path):
+    d = doc(current_state="QUALITY_GATE", gates=[{"gate": "secrets", "status": "PASS"}])
+    assert "MAN-020" not in ids(manifest.transition(write(tmp_path, d), "COMMIT_PR"))
