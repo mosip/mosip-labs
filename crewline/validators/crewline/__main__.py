@@ -2,7 +2,7 @@
 
 Workflow
   python -m crewline discover      --repo <module repo> --module <name> [--out <dir>] [--force]   # module onboarding
-  python -m crewline manifest     <task-manifest.json> [--to <STATE> [--apply --note <text>]]
+  python -m crewline manifest     <task-manifest.json> [--to <STATE> [--apply [--walk] --note <text>]]
   python -m crewline tools         [--only <capability>]
   python -m crewline pack          [--list | --set <id>]          # product pack (default mosip)
 Development (any repository)
@@ -27,9 +27,10 @@ Development (any repository)
   python -m crewline skill-surface     # harness load, rule-id overlap, instruction scan, skill lift (lift does not gate)
   python -m crewline manifest      <m> --next                   # every legal move, each precondition with its state
   python -m crewline status        [<id>]                       # state, repair attempts left, legal moves, open approvals
-  python -m crewline review record --review <name> --result <PASS|FINDINGS|WAIVED> --reviewer <ctx> [--id <id>]
+  python -m crewline review record --review <name> --result <PASS|PASS_WITH_LIMITATIONS|FINDINGS|WAIVED> --reviewer <ctx> [--id <id>]
   python -m crewline approval add  --for <action> --approver <person> --reason <r> --scope <s> [--exception --gate <g>] [--follow-up <key>]
-  python -m crewline limitation add --lim <KL-id> [--text <t>] [--ref <file:line>] [--follow-up <key> | --no-follow-up <reason>]
+  python -m crewline decide --file <decision.yaml> [--apply] [--id <id>]   # one decision: preview, then all or nothing
+  python -m crewline limitation add --lim <KL-id> [--text <t>] [--ref <file:line>] [--follow-up <key> | --no-follow-up <reason>] [--by <person>]
   python -m crewline ci-coverage   --manifest <m>               # test suites this task ran that no CI workflow runs
   python -m crewline resume        [<id>]                       # generate HANDOVER.md from the manifest; make the task active
   python -m crewline gates refresh [--id <id>] [--state <S> | --all] [--rerun]   # re-run and re-record gates a command decides
@@ -324,14 +325,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--tracker-url", dest="tracker_url", help="for new: link this ticket URL on the new manifest")
     p.add_argument("--from-jira", dest="from_jira", help="for new: Jira issue URL")
     p.add_argument("--no-ticket", dest="no_ticket", help="for new: reason there is no ticket")
-    p.add_argument("--inherit", dest="inherit_from", help="for new: copy tracker, base-branch and worktree approvals from this task id")
+    p.add_argument("--inherit", dest="inherit_from", help="for new: copy the base-branch and worktree approvals from this task id (nothing else)")
     p = sub.add_parser("status", help="state, repair attempts left, legal moves, open approvals")
     p.add_argument("task_id", nargs="?", help="default: the active task")
     p = sub.add_parser("review", help="review record: write a review result without hand-editing the manifest")
     p.add_argument("action", choices=["record"]); task_arg(p)
     p.add_argument("--review", required=True,
                    help="implementation_review, fresh_context_review, security_review, design_readiness, plan_readiness, testcase_readiness")
-    p.add_argument("--result", help="PASS, PASS_CONDITIONAL, FINDINGS, WAIVED (security_review: NOT_APPLICABLE)")
+    p.add_argument("--result", help="PASS, PASS_WITH_LIMITATIONS, PASS_CONDITIONAL, FINDINGS, WAIVED (security_review: NOT_APPLICABLE)")
     p.add_argument("--reviewer", help="context id of the reviewer")
     p.add_argument("--condition", help="with PASS_CONDITIONAL: what still had to be true")
     p.add_argument("--evidence", dest="review_evidence", help="with PASS_CONDITIONAL: file that shows the condition was met")
@@ -382,6 +383,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("action", choices=["set", "base"]); task_arg(p)
     p.add_argument("--path", dest="scope_path", action="append", default=[])
     p.add_argument("--commit", dest="base_commit")
+    p = sub.add_parser("test-plan", help="test-plan set: where system tests run (test_plan.environment / kind)")
+    p.add_argument("action", choices=["set"]); task_arg(p)
+    p.add_argument("--kind", dest="tp_kind", choices=["branch-deployed-env", "local-stack", "post-merge-deferred",
+                                                       "local-test-rig"])
+    p.add_argument("--environment", dest="tp_env")
+    p.add_argument("--suite", dest="tp_suites", action="append", default=[])
+    p.add_argument("--case", dest="tp_cases", action="append", default=[])
     p = sub.add_parser("decision", help="decision add or reopen: a user decision that must survive compaction")
     p.add_argument("action", choices=["add", "reopen"]); task_arg(p)
     p.add_argument("--key", dest="decision_key", required=True); p.add_argument("--value", dest="decision_value", required=True)
@@ -408,6 +416,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("action", choices=["add"]); task_arg(p)
     p.add_argument("--lim", required=True, help="limitation id, e.g. KL-PYSDK-001"); p.add_argument("--text")
     p.add_argument("--ref", action="append", default=[]); p.add_argument("--follow-up"); p.add_argument("--no-follow-up")
+    p.add_argument("--by", dest="lim_by", help="the person who accepted it (needed for a review PASS_WITH_LIMITATIONS)")
+    p = sub.add_parser("decide", help="record one decision (limitations, decisions, exceptions, deferrals, approvals) "
+                                      "from a YAML file: a preview first, then --apply records all or nothing")
+    task_arg(p)
+    p.add_argument("--file", dest="decision_file", required=True)
+    p.add_argument("--apply", dest="decide_apply", action="store_true")
     p = sub.add_parser("ci-coverage", help="test suites this task ran that no CI workflow runs")
     p.add_argument("--manifest", required=True)
     p = sub.add_parser("resume", help="write and print the hand-over of a task from its manifest, and make it active")
@@ -451,6 +465,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--next", action="store_true", help="every legal move and each precondition with its current state")
     p.add_argument("--apply", action="store_true", help="record the transition if every guard passes")
     p.add_argument("--note", default="")
+    p.add_argument("--walk", action="store_true",
+                   help="with --apply: move along the default path to --to, checking every state on the way (B98)")
     p.add_argument("--resume-state", help="with --to WAITING_FOR_USER: the state to resume to")
 
     raw = list(sys.argv[1:] if argv is None else argv)
@@ -677,18 +693,25 @@ def main(argv: list[str] | None = None) -> int:
             res = task.run(a.action, a.task_id, a.task_type, getattr(a, "task_out", None), getattr(a, "task_from", None),
                            a.task_base, a.task_branch, a.task_repos, a.task_report, getattr(a, "tracker_url", None),
                            getattr(a, "inherit_from", None), getattr(a, "from_jira", None), getattr(a, "no_ticket", None))
-        elif a.cmd in ("status", "review", "approval", "limitation", "tracker", "ac", "scope", "decision", "packet", "refs",
+        elif a.cmd in ("status", "review", "approval", "limitation", "tracker", "ac", "scope", "decision", "decide", "packet", "refs",
                        "fresh-review", "as-built",
-                       "results", "impl", "input-readiness", "quality-gate", "paths", "batch"):
+                       "results", "impl", "input-readiness", "quality-gate", "paths", "batch", "test-plan"):
             from . import records
             path = _task_manifest(getattr(a, "manifest", None), a.task_id)
             closed = False
             if not path and a.cmd == "status":
                 path, closed = _latest_manifest(), True
             if not path:
-                res = Result.not_run(a.cmd, "no task manifest: pass --id, or activate a task")
+                if a.task_id:
+                    res = Result.not_run(a.cmd, f"task {a.task_id} not found under {task.tasks_root()}: run this from the "
+                                         "repository that holds .crewline-work, or pass --manifest <path>")
+                else:
+                    res = Result.not_run(a.cmd, "no task manifest: pass --id, or activate a task")
             elif a.cmd == "status":
                 res = records.status(path, closed)
+            elif a.cmd == "decide":
+                from . import decide
+                res = decide.run(path, a.decision_file, a.decide_apply)
             elif a.cmd == "tracker" and a.action == "link":
                 res = records.tracker_link(path, a.key or "", a.url or "", a.approver or "")
             elif a.cmd == "tracker" and a.action == "preview":
@@ -712,6 +735,8 @@ def main(argv: list[str] | None = None) -> int:
                 res = records.quality_gate(path)
             elif a.cmd == "paths":
                 res = records.scope_set(path, a.scope_path, a.base_commit)
+            elif a.cmd == "test-plan":
+                res = records.test_plan_set(path, a.tp_kind, a.tp_env, a.tp_suites, a.tp_cases)
             elif a.cmd == "decision":
                 res = records.decision_add(path, a.decision_key, a.decision_value, a.decision_by, a.decision_source,
                                            a.action == "reopen")
@@ -768,7 +793,7 @@ def main(argv: list[str] | None = None) -> int:
                                                a.follow_up, a.no_follow_up, a.human_evidence, targets, gates, a.expires,
                                                a.for_later, budget_limit=a.budget_limit)
             else:
-                res = records.limitation_add(path, a.lim, a.text, a.ref, a.follow_up, a.no_follow_up)
+                res = records.limitation_add(path, a.lim, a.text, a.ref, a.follow_up, a.no_follow_up, a.lim_by)
         elif a.cmd == "ci-coverage":
             from . import ci_coverage
             res = ci_coverage.run(a.manifest)
@@ -833,6 +858,8 @@ def main(argv: list[str] | None = None) -> int:
                 manifest.stamp_manifest(a.manifest)
             if a.next:
                 res = manifest.next_report(a.manifest)
+            elif a.to and a.apply and a.walk:
+                res = manifest.walk(a.manifest, a.to, a.note)
             elif a.to and a.apply:
                 res = manifest.apply(a.manifest, a.to, a.note)
             else:

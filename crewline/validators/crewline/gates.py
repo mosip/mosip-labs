@@ -5,6 +5,7 @@ Replaces per-task scripts (PP-PYSDK's repair4_gates.py set gates to PASS by hand
   GAT-002  a gate is not PASS after the refresh                                                            BLOCK
   GAT-003  not refreshed: a review, human or environment-bound gate; says who or what produces it           INFO
   GAT-004  the task has no repository path or base to run against                                           BLOCK
+  GAT-005  a gate is not PASS, but a person recorded an open exception for it (B68): shown as EXCEPTED        INFO
 
 Evidence gates (build, unit_tests, component_tests, dependency_security, system_tests) re-check their `crewline run` records,
 so a record made before the repair is stale. `--rerun` executes the recorded command again first; never for system tests,
@@ -166,9 +167,15 @@ def _full_regression(r: Repo) -> Result:
 
 
 def _open_exception(doc: dict, gate: str) -> bool:
-    return any(e.get("gate") == gate and not e.get("removed_at") and not e.get("test_ids")
+    return any(e.get("gate") == gate and not e.get("removed_at") and not e.get("test_ids") and not manifest.foreign(e)
                and e.get("approver") and e.get("reason") and e.get("timestamp")
                for e in doc.get("exceptions") or [])
+
+
+def _exception_follow_up(doc: dict, gate: str) -> str:
+    keys = [str(e.get("follow_up")) for e in doc.get("exceptions") or []
+            if e.get("gate") == gate and not e.get("removed_at") and e.get("follow_up") and not manifest.foreign(e)]
+    return ", ".join(dict.fromkeys(keys))
 
 
 def _branch_scope(r: Repo) -> Result:
@@ -222,16 +229,55 @@ def _records(gate: str, r: Repo, rerun: bool) -> Result:
     if not found:
         return Result.not_run(gate, f"no {folder.name}/{RECORDS[gate]}: record it with crewline run --repo {r.path} --out "
                                     f"<task>/evidence/{RECORDS[gate].replace('*', '')} -- <command>")
+    found, superseded = _newest_per_repo(found) if gate in RERUN else (found, [])
     res = Result(gate, inputs={"records": [str(p) for p in found]})
+    for old, new in superseded:
+        res.add("EVD-022", INFO, f"{old.name} superseded by the newer {new.name}", path=str(old))
     for p in found:
         one = _rerun(p, r) if rerun and gate in RERUN else None
         if one is None or one.status == "PASS":
             one = evidence.run(str(p), r.path)
         res.findings += one.findings
+        if gate in ("unit_tests", "component_tests"):
+            try:
+                cmd = str((json.loads(p.read_text(encoding="utf-8")) or {}).get("command") or "")
+            except (OSError, ValueError, AttributeError):
+                cmd = ""
+            ignored = evidence.ignores_tests(cmd)
+            if ignored:
+                res.add("EVD-021", BLOCK, f"{p.name} ran with `{ignored}`: failing tests exit 0, so it proves nothing",
+                        path=str(p), remediation="re-record the run without it")
         if one.status == "NOT_RUN":
             res.status = "NOT_RUN"
             res.summary = one.summary
     return res.finish()
+
+
+def _newest_per_repo(paths: list[Path]) -> tuple[list[Path], list[tuple[Path, Path]]]:
+    """B119: the newest record per repository decides a re-runnable gate (build, unit, component, dependency scan).
+
+    On MOSIP-45835 a clean `unit-final.json` (exit 0, current sources) could not pass unit_tests because the failed
+    `unit.json` and a stale `step6-unit-clean.json` from before later edits were still in the evidence folder. Those are
+    earlier attempts, not separate results; they are listed as superseded (EVD-022)."""
+    from datetime import datetime, timezone
+    rows = []
+    for p in paths:
+        try:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            rec = {}
+        rec = rec if isinstance(rec, dict) else {}
+        repo = str(Path(rec.get("repo") or "").resolve()).lower() if rec.get("repo") else ""
+        when = str(rec.get("started_at") or "") or datetime.fromtimestamp(
+            p.stat().st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rows.append((repo, when, p))
+    newest: dict[str, tuple[str, Path]] = {}
+    for repo, when, p in rows:
+        if repo not in newest or when > newest[repo][0]:
+            newest[repo] = (when, p)
+    keep = {p for _, p in newest.values()}
+    superseded = [(p, newest[repo][1]) for repo, _, p in rows if p not in keep]
+    return [p for p in paths if p in keep], superseded
 
 
 def _rerun(record: Path, r: Repo) -> Result:
@@ -290,8 +336,15 @@ def refresh(manifest_path: str, state: str | None = None, every: bool = False, r
         repos = [Repo(manifest_path, doc, {})]
     runnable = [r for r in repos if r.path and r.base and Path(r.path).is_dir()]
     if len(runnable) < len(repos) and any(n in REPO_RUNNERS or n in RECORDS or n == "deterministic_validation" for n in names):
+        missing = [r for r in repos if not (r.path and r.base and Path(r.path).is_dir())]
+        why = "; ".join(f"{getattr(r, 'name', '') or r.path or '?'}: "
+                        + ("no base commit" if r.path and Path(r.path).is_dir() else f"no checkout at {r.path or '(no path)'}")
+                        for r in missing)
+        # I62: name the command; MOSIP-45835 had a path but no base, and nothing said how to record one
         res.add("GAT-004", BLOCK, "scope.repositories[] needs path and baseline_commit (or base_ref) of an existing checkout; "
-                                  "repository gates are recorded NOT_RUN")
+                                  f"repository gates are recorded NOT_RUN ({why})",
+                remediation=f"crewline paths base --id {doc.get('task_id') or '<id>'} --commit <the commit the task "
+                            "branched from>")
 
     recorded = {g.get("gate"): g for g in doc.get("gates", [])}
     fresh: dict[str, tuple[str, str, list[str], str]] = {}
@@ -333,7 +386,10 @@ def refresh(manifest_path: str, state: str | None = None, every: bool = False, r
             why = f"{one.summary}" + (f" ({', '.join(blocks)})" if blocks else "") + " [crewline gates refresh]"
             commit = _head(items[0][0]) if items[0][0] else _head(runnable[0] if runnable else None)
             fresh[gate] = (one.status, why, [out.relative_to(Path(manifest_path).parent).as_posix()], commit)
-            if one.status != "PASS":
+            if one.status != "PASS" and _open_exception(doc, name):
+                follow = _exception_follow_up(doc, name)
+                res.add("GAT-005", INFO, f"{gate}: EXCEPTED ({one.status}: {why})" + (f"; follow-up {follow}" if follow else ""))
+            elif one.status != "PASS":
                 res.add("GAT-002", BLOCK, f"{gate}: {one.status}: {why}", remediation="fix it, or a human records an exception")
             else:
                 res.add("GAT-001", INFO, f"{gate}: PASS")
