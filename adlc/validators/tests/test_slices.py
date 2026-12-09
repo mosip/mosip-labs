@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 
 from adlc import manifest, slices, task
 from adlc.gitio import changed_or_wide
@@ -106,24 +107,42 @@ def test_rewind_keeps_the_packet_and_drops_later_gates(tmp_path):
 def test_links_come_from_the_packet_text(tmp_path):
     doc = task.skeleton("slice-6", "feature")
     path = _manifest(tmp_path, doc)
-    slices.plan(path, "U1")
+    slices.plan(path, "U1,U2")
     packets = tmp_path / "packets"
     packets.mkdir(exist_ok=True)
     (packets / "REQUIREMENT_ANALYSIS.md").write_text(
-        "## AC-1\n\nThe story is U1 in `src/App.java`.\n", encoding="utf-8")
+        "## AC-1\n\nThe story is U1 in `src/A.java`.\n\n## AC-2\n\nU2 in `src/B.java`.\n", encoding="utf-8")
+    (packets / "links.md").write_text("## AC-9\n\nU9 in `src/Z.java`.\n", encoding="utf-8")
     res = slices.links(path)
     assert res.status == "PASS"
     overview = (packets / "links.md").read_text(encoding="utf-8")
-    assert "AC-1 -> U1" in overview and "U1 -> src/App.java" in overview
+    assert "AC-1 -> U1" in overview and "U1 -> src/A.java" in overview
+    assert "AC-1 -> U2" not in overview and "AC-9" not in overview
     section = slices.section(str(packets / "REQUIREMENT_ANALYSIS.md"), "AC-1")
-    assert section.status == "PASS" and "src/App.java" in section.findings[0].message
+    assert section.status == "PASS" and "src/A.java" in section.findings[0].message
 
 
-def test_unknown_diff_is_wide(tmp_path):
-    mode, _files, why = changed_or_wide(tmp_path, "HEAD")
-    assert mode == "wide" and why
+def test_reset_archives_a_started_plan(tmp_path):
+    doc = task.skeleton("slice-reset", "feature")
+    path = _manifest(tmp_path, doc)
+    slices.plan(path, "U1")
+    slices.next_unit(path)
+    blocked = slices.plan(path, "U2")
+    assert blocked.status == "FAIL"
+    assert slices.reset_plan(path).status == "PASS"
+    assert slices.plan(path, "U2").status == "PASS"
+
+
+def test_unknown_diff_is_not_an_empty_pass(tmp_path):
     res = slices.sensor(str(tmp_path), "HEAD")
-    assert res.status == "PASS" and res.inputs["mode"] == "wide"
+    assert res.status == "NOT_RUN"
+
+
+def test_wide_scan_includes_untracked_files(tmp_path):
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "secret.txt").write_text("token\n", encoding="utf-8")
+    mode, files, why = changed_or_wide(tmp_path, "missing-base")
+    assert mode == "wide" and why and "secret.txt" in files
 
 
 def test_two_active_units_block(tmp_path):

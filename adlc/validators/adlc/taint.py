@@ -12,10 +12,18 @@ import json
 import re
 from pathlib import Path
 
-PAYLOAD = re.compile(
-    r"(?:\|\s*(?:sh|bash|pwsh|powershell)\b|&&\s*\S+|;\s*(?:rm|curl|wget|powershell|pwsh|bash|sh)\b|`[^`]{4,}`|\$\([^)]{4,}\))"
-)
-COMMAND_LINE = re.compile(r"(?m)^[ \t>]*(?:git|curl|wget|rm|powershell|pwsh|bash|sh|python|cmd)[^\n]{12,}$")
+PAYLOAD_PIPE = re.compile(r"\|\s*(?:sh|bash|pwsh|powershell)\b")
+SEGMENT = re.compile(r"\s*(?:&&|\|\||;|\n)\s*")
+
+
+def _segments(text: str) -> list[str]:
+    return [part.strip() for part in SEGMENT.split(text) if part.strip()]
+
+
+def _dangerous(segment: str) -> bool:
+    compact = re.sub(r"\s+", "", segment)
+    return bool(PAYLOAD_PIPE.search(segment) or "|sh" in compact or "|bash" in compact
+                or re.search(r"`[^`]{4,}`|\$\([^)]{4,}\)", segment))
 
 
 def corpus_for(manifest_path: str | None) -> str:
@@ -44,15 +52,22 @@ def corpus_for(manifest_path: str | None) -> str:
 
 
 def command_hit(command: str, corpus: str) -> str:
-    """The payload from `corpus` that `command` copies, or empty when the command is clean."""
+    """A copied dangerous command, or empty when the command is clean.
+
+    The whole command has to appear in the corpus. A shared fragment such as `&& make` is not a copy.
+    A compact `|sh` payload still counts.
+    """
     if not command or not corpus.strip():
         return ""
-    for match in PAYLOAD.finditer(corpus):
-        frag = match.group(0).strip()
-        if len(frag) >= 4 and frag in command:
-            return frag
-    for match in COMMAND_LINE.finditer(corpus):
-        line = match.group(0).strip().lstrip("> ").strip()
-        if line and line in command:
-            return line[:80]
+    compact_corpus = re.sub(r"\s+", "", corpus)
+    whole = command.strip()
+    whole_compact = re.sub(r"\s+", "", whole)
+    if re.search(r"&&|\|\||\||;|`|\$\(", whole) and (whole in corpus or (whole_compact and whole_compact in compact_corpus)):
+        return whole[:80]
+    for segment in _segments(whole):
+        if not _dangerous(segment):
+            continue
+        compact = re.sub(r"\s+", "", segment)
+        if segment in corpus or (compact and compact in compact_corpus):
+            return segment[:80]
     return ""

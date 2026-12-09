@@ -175,17 +175,16 @@ def _hook_in_process(path: Path, hook_args: list[str], stdin: str | None) -> sub
     """Run the real hook package in this process. A second Python start was paid on every read, edit, and shell call."""
     import io
 
-    validators = str(path / "validators")
-    if validators not in sys.path:
-        sys.path.insert(0, validators)
-    from adlc.hook import main as hook_main
-
     stdout, stderr = io.StringIO(), io.StringIO()
     old_in, old_out, old_err = sys.stdin, sys.stdout, sys.stderr
     code = 1
     try:
         sys.stdin = io.StringIO(stdin or "")
         sys.stdout, sys.stderr = stdout, stderr
+        validators = str(path / "validators")
+        if validators not in sys.path:
+            sys.path.insert(0, validators)
+        from adlc.hook import main as hook_main
         returned = hook_main(list(hook_args))
         code = returned if isinstance(returned, int) else 0
     except SystemExit as exc:

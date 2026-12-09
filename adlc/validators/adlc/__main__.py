@@ -360,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-ticket", dest="no_ticket", help="for new: reason there is no ticket")
     p.add_argument("--inherit", dest="inherit_from", help="for new: copy the base-branch and worktree approvals from this task id (nothing else)")
     p = sub.add_parser("slices", help="units, pace, workflow pin, rewind, and derived links")
-    p.add_argument("action", choices=["plan", "next", "approve", "pace", "revise", "accept", "finding",
+    p.add_argument("action", choices=["plan", "reset", "next", "approve", "pace", "revise", "accept", "finding",
                                       "sensor", "links", "section", "rewind", "accept-workflow", "check"])
     p.add_argument("--manifest")
     p.add_argument("--units", help="U1,U2:U1,U3:U1+U2")

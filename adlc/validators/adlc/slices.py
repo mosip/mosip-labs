@@ -31,12 +31,14 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import manifest
 from .gitio import changed_or_wide
 from .result import BLOCK, INFO, WARN, Result
+from .workspace import TERMINAL_OUTCOMES, TERMINAL_STATES
 
 DONE = {"approved", "accepted"}
 REVISIONS = 3
@@ -186,7 +188,7 @@ def plan(path: str, spec: str) -> Result:
     if doc is None:
         return res.finish()
     if any(u.get("status") in {"active", *DONE} for u in _units(doc)):
-        res.add("SLC-001", BLOCK, "units already started; rewind before replacing the plan")
+        res.add("SLC-001", BLOCK, "units already started; `adlc slices reset` archives the schedule, then plan again")
         return res.finish()
     units = parse_units(spec or "")
     if not units:
@@ -208,6 +210,25 @@ def plan(path: str, spec: str) -> Result:
     doc["slices"]["revisions"] = {u["id"]: 0 for u in units}
     doc["slices"]["pace"] = ""
     return _write(path, doc, res, f"planned {len(units)} unit(s)")
+
+
+def reset_plan(path: str) -> Result:
+    """Archive the unit schedule so a new plan can replace it. Rewind does not clear unit status."""
+    res = Result("slices", inputs={"manifest": path, "action": "reset"})
+    doc = _load(path, res)
+    if doc is None:
+        return res.finish()
+    sl = doc["slices"]
+    doc["slices"].setdefault("history", []).append({
+        "at": _now(), "kind": "plan-reset",
+        "units": sl.get("units") or [], "pace": sl.get("pace") or "",
+        "revisions": sl.get("revisions") or {}, "cross_unit": sl.get("cross_unit") or [],
+    })
+    sl["units"] = []
+    sl["pace"] = ""
+    sl["revisions"] = {}
+    sl["cross_unit"] = []
+    return _write(path, doc, res, "archived the unit schedule")
 
 
 def next_unit(path: str) -> Result:
@@ -323,7 +344,10 @@ def sensor(repo: str, base: str) -> Result:
     res = Result("slices", inputs={"action": "sensor", "repo": repo, "base": base})
     if not repo or not base:
         return Result.not_run("slices", "sensor needs --repo and --base")
-    mode, files, why = changed_or_wide(repo, base)
+    try:
+        mode, files, why = changed_or_wide(repo, base)
+    except (RuntimeError, OSError) as exc:
+        return Result.not_run("slices", f"changed files could not be listed: {exc}")
     if mode == "wide":
         res.add("SLC-002", INFO, f"changed files could not be read ({why}); {len(files)} tracked path(s) in scope")
     else:
@@ -339,6 +363,8 @@ def _packet_text(task: Path) -> str:
         return ""
     parts = []
     for path in sorted(folder.glob("*.md")):
+        if path.name == "links.md":
+            continue
         try:
             parts.append(path.read_text(encoding="utf-8", errors="replace"))
         except OSError:
@@ -363,18 +389,17 @@ def links(path: str) -> Result:
             seen.add(key)
             edges.append({"src": src, "dst": dst, "kind": kind})
 
-    for match in AC_ID.finditer(text):
-        window = text[match.start():match.start() + 200]
+    for chunk in re.split(r"(?m)(?=^## )", text) or [text]:
+        for match in AC_ID.finditer(chunk):
+            for unit_id in unit_ids:
+                if re.search(rf"\b{re.escape(unit_id)}\b", chunk):
+                    add(match.group(1), unit_id, "ac-unit")
+            for ref in FILE_REF.findall(chunk):
+                add(match.group(1), ref, "ac-file")
         for unit_id in unit_ids:
-            if re.search(rf"\b{re.escape(unit_id)}\b", window):
-                add(match.group(1), unit_id, "ac-unit")
-        for ref in FILE_REF.findall(window):
-            add(match.group(1), ref, "ac-file")
-    for unit_id in unit_ids:
-        for match in re.finditer(rf"\b{re.escape(unit_id)}\b", text):
-            window = text[match.start():match.start() + 200]
-            for ref in FILE_REF.findall(window):
-                add(unit_id, ref, "unit-file")
+            if re.search(rf"\b{re.escape(unit_id)}\b", chunk):
+                for ref in FILE_REF.findall(chunk):
+                    add(unit_id, ref, "unit-file")
     doc["slices"]["links"] = {"edges": edges}
     overview = Path(path).parent / "packets" / "links.md"
     overview.parent.mkdir(parents=True, exist_ok=True)
@@ -419,10 +444,17 @@ def rewind(path: str, to_state: str, note: str) -> Result:
         return res.finish()
     ctx = manifest.Ctx(doc)
     order = list(ctx.order)
-    if to_state not in order:
-        res.add("SLC-008", BLOCK, f"unknown state {to_state}")
+    path_states = list(ctx.path)
+    if to_state not in path_states:
+        res.add("SLC-008", BLOCK, f"{to_state} is not on this task's path")
         return res.finish()
     current = doc.get("current_state")
+    if current in {"FAILURE_TRIAGE", "S_ESCALATE"}:
+        res.add("SLC-008", BLOCK, f"leave {current} with adlc manifest, not rewind")
+        return res.finish()
+    if current in TERMINAL_STATES or doc.get("outcome") in TERMINAL_OUTCOMES:
+        res.add("SLC-008", BLOCK, "a closed task is not rewound")
+        return res.finish()
     if current not in order:
         current = doc.get("resume_state")
     if current not in order or order.index(to_state) >= order.index(current):
@@ -447,15 +479,31 @@ def rewind(path: str, to_state: str, note: str) -> Result:
     doc["gates"] = kept
     doc["current_state"] = to_state
     packets = Path(path).parent / "packets"
-    dest = packets / "superseded" / stamp.replace(":", "").replace("-", "")
-    if packets.is_dir():
-        for state in order[target + 1:]:
-            src = packets / f"{state}.md"
-            if src.is_file():
-                dest.mkdir(parents=True, exist_ok=True)
-                src.rename(dest / src.name)
+    dest = packets / "superseded" / (stamp.replace(":", "").replace("-", "") + "-" + uuid.uuid4().hex[:8])
+    moved: list[tuple[Path, Path]] = []
+    try:
+        if packets.is_dir():
+            for state in order[target + 1:]:
+                src = packets / f"{state}.md"
+                if src.is_file():
+                    dest.mkdir(parents=True, exist_ok=True)
+                    target_path = dest / src.name
+                    src.rename(target_path)
+                    moved.append((target_path, src))
+    except OSError as exc:
+        for target_path, src in reversed(moved):
+            if target_path.exists() and not src.exists():
+                target_path.rename(src)
+        res.add("SLC-008", BLOCK, f"packets were not moved: {exc}")
+        return res.finish()
     res.add("SLC-008", INFO, f"rewound to {to_state}; earlier packets are under packets/superseded/")
-    return _write(path, doc, res, f"rewound to {to_state}")
+    saved = _write(path, doc, res, f"rewound to {to_state}")
+    if saved.status != "PASS":
+        for target_path, src in reversed(moved):
+            if target_path.exists() and not src.exists():
+                src.parent.mkdir(parents=True, exist_ok=True)
+                target_path.rename(src)
+    return saved
 
 
 def accept_workflow(path: str) -> Result:
@@ -479,6 +527,8 @@ def run(action: str, manifest_path: str | None = None, units: str | None = None,
         return Result.not_run("slices", "pass --manifest")
     if action == "plan":
         return plan(manifest_path, units or "")
+    if action == "reset":
+        return reset_plan(manifest_path)
     if action == "next":
         return next_unit(manifest_path)
     if action == "approve":

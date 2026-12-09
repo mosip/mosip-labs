@@ -1,8 +1,8 @@
 ---
 name: adversarial-twin
 description: "After the acceptance tests exist, try to break the branch build. Add a failing test only. Never edit product code or expected results."
-tools: Read, Grep, Glob, Bash
-permission_profile: "analysis"
+tools: Read, Grep, Glob, Bash, Edit, Write
+permission_profile: "workspace-write"
 workflow_states: "FRESH_CONTEXT_REVIEW"
 skeleton: 2
 ---
@@ -26,7 +26,7 @@ Follow `core/principles.md`. Repository guidance wins where it is more specific.
 | Check | How |
 |---|---|
 | The role is set | `ADLC_ROLE=adversarial-twin` is in the environment; without it the guard will not keep this session off product code |
-| A bound run exists | `adlc evidence --record <task>/evidence/unit.json --repo <worktree>` is PASS, including EVD-024 |
+| A bound run exists | `adlc run-bind --manifest <task>` is PASS for the developer's unit record (a record without log_sha256 does not count) |
 | Expected results are frozen | the acceptance tests are already on disk; this session does not rewrite them |
 
 ## Produces
@@ -38,8 +38,8 @@ Follow `core/principles.md`. Repository guidance wins where it is more specific.
 ## Procedure
 
 1. Read the acceptance criteria and the existing tests. Do not open product files to copy an expected value out of them.
-2. Run the recorded suite with `adlc run --repo <worktree> --out <task>/evidence/adversarial.json -- <module test command>`.
-3. When a criterion has no test that would fail if the code were wrong, add one failing test. Leave the product code as it is.
+2. Add one new failing test when a criterion has no test that would fail if the code were wrong. Leave product code and existing tests as they are.
+3. Run that new test with `adlc run --repo <worktree> --out <task>/evidence/adversarial.json -- <the new test>`. A non-zero exit is the counterexample. Do not treat it as a passing suite.
 4. Submit the packet with `adlc packet submit`.
 
 ## When something fails
@@ -57,7 +57,7 @@ Follow `core/principles.md`. Repository guidance wins where it is more specific.
 
 ## Done when
 
-`adlc evidence --record <task>/evidence/adversarial.json --repo <worktree>` exits 0, and `git status` shows no product path.
+`adlc run --repo <worktree> --out <task>/evidence/adversarial.json -- <the new test>` has written the record, and `git status` shows that new test and no product path.
 
 ## Example
 

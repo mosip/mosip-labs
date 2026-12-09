@@ -219,7 +219,11 @@ def repeated_rules(lines: list[str]) -> dict[str, int]:
             text = block.get("text", "") if block.get("type") == "text" else _result_text(block)
             if turn["type"] != "user" and block.get("type") != "tool_result":
                 continue
+            seen: set[str] = set()
             for rule in RULE_ID.findall(text or ""):
+                if rule in seen:
+                    continue
+                seen.add(rule)
                 counts[rule] = counts.get(rule, 0) + 1
     return {rule: n for rule, n in counts.items() if n >= 2}
 
@@ -241,6 +245,9 @@ def scaffold(session: str, out_dir: str) -> Result:
     for rule, count in sorted(repeated.items()):
         stem = rule.replace("-", "_").lower()
         target = dest / f"test_observed_{stem}.py"
+        if target.exists():
+            res.add("OBS-003", INFO, f"left {target.name} in place ({rule} x{count})", path=str(target))
+            continue
         target.write_text(
             f'"""OBS-003: {rule} appeared {count} times in {tp.name}.\n\n'
             "Replace the assertion with the validator behavior that should have blocked this miss.\n"

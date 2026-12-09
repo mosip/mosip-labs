@@ -37,8 +37,12 @@ def run(manifest_path: str) -> Result:
                     path=f"$.hard_dependencies[{i}]",
                     remediation="record the consumer commit sha, then adlc run of its contract")
             continue
-        record = path.parent / "evidence" / f"rehearsal-{sha[:12]}.json"
-        _rec, why = _load_record(str(record), path.parent)
+        record = (path.parent / "evidence" / f"rehearsal-{sha[:12]}.json").resolve()
+        rec, why = _load_record(str(record), path.parent)
+        if not why and rec is not None:
+            recorded = " ".join(str(x) for x in rec["argv"]) if isinstance(rec.get("argv"), list) and rec.get("argv") else str(rec.get("command") or "")
+            if " ".join(recorded.split()) != " ".join(contract.split()):
+                why = f"recorded command {recorded!r} is not the contract"
         if why:
             res.add("RHR-001", BLOCK,
                     f"consumer contract for {sha[:12]} is not a bound passing run ({why})",

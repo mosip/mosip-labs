@@ -88,10 +88,13 @@ def _secrets(r: Repo) -> Result:
     When the diff cannot be read, score every tracked file. An empty list would hide a secret.
     """
     root = Path(r.path)
-    mode, changed, why = changed_or_wide(r.path, r.base)
+    try:
+        mode, changed, why = changed_or_wide(r.path, r.base)
+    except (RuntimeError, OSError) as exc:
+        return Result.not_run("secrets", f"changed files could not be listed: {exc}")
     if mode == "wide":
         res = secrets_scan.run(list(changed), r.path, allowlist=_secrets_allow(r), lines=None)
-        res.add("SLC-002", INFO, f"changed files could not be read ({why}); scanned the tracked tree")
+        res.add("SLC-002", INFO, f"changed files could not be read ({why}); scanned tracked and untracked files")
         return res.finish()
     renames = rename_sources(root, r.base)
     files, lines = [], {}

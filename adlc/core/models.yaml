@@ -29,5 +29,4 @@ states:
   IMPLEMENTATION: software-developer
   IMPLEMENTATION_REVIEW: code-reviewer
   FRESH_CONTEXT_REVIEW: fresh-context-reviewer
-  ADVERSARIAL_REVIEW: adversarial-twin
   FAILURE_TRIAGE: failure-analyst

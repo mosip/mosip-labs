@@ -16,9 +16,14 @@ from .result import BLOCK, Result
 RUN_GATES = ("build", "unit_tests", "component_tests", "system_tests", "dependency_security")
 
 
-def _load_record(ref: str, task: Path) -> tuple[dict | None, str]:
+def _load_record(ref: str, task: Path, seen: set[str] | None = None) -> tuple[dict | None, str]:
+    seen = seen if seen is not None else set()
+    key = str(ref)
+    if key in seen:
+        return None, f"{ref} repeats"
+    seen.add(key)
     path = Path(ref)
-    if not path.is_file():
+    if not path.is_absolute():
         path = task / ref
     if not path.is_file():
         return None, f"{ref} is not a file"
@@ -26,8 +31,21 @@ def _load_record(ref: str, task: Path) -> tuple[dict | None, str]:
         rec = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         return None, f"{path.name} is not a run record: {e}"
-    if not isinstance(rec, dict) or "command" not in rec or "exit_code" not in rec:
+    if not isinstance(rec, dict):
         return None, f"{path.name} is not an adlc run record"
+    nested = rec.get("inputs", {}).get("records") if isinstance(rec.get("inputs"), dict) else None
+    if "exit_code" not in rec and isinstance(nested, list) and nested:
+        reasons = []
+        for item in nested:
+            found, why = _load_record(str(item), task, seen)
+            if found is not None:
+                return found, ""
+            reasons.append(why)
+        return None, "; ".join(reasons) or f"{path.name} names no bound run"
+    if "command" not in rec or "exit_code" not in rec:
+        return None, f"{path.name} is not an adlc run record"
+    if rec.get("stopped"):
+        return None, f"{path.name} was stopped"
     if rec.get("exit_code") != 0:
         return None, f"{path.name} exit code is {rec.get('exit_code')}"
     recorded = rec.get("log_sha256")
