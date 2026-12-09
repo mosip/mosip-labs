@@ -1358,7 +1358,11 @@
           "type": "string",
           "description": "the session_id this for_later allow belongs to"
         },
-        "budget_limit": {"type": "integer", "minimum": 1, "description": "token_budget exception: the new per-task ceiling in the budget metric; spend past it blocks again"}
+        "budget_limit": {"type": "integer", "minimum": 1, "description": "token_budget exception: the new per-task ceiling in the budget metric; spend past it blocks again"},
+        "bound_sha256": {
+          "type": "string",
+          "description": "hash of the granting fields at approval time; a later edit of those fields does not apply (1.3.0)"
+        }
       }
     }
   }

@@ -50,6 +50,7 @@ from pathlib import Path
 
 import yaml
 
+from .exceptions import live as exception_live
 from .result import BLOCK, INFO, WARN, Finding, Result
 
 CORE = Path(__file__).resolve().parents[2]
@@ -216,7 +217,7 @@ class Ctx:
             return True, ""                  # the template states why this type has nothing for the gate to measure
         if "gate" in guard and gate in GUARD_WAIVABLE and any(
                 e.get("gate") == gate and not e.get("test_ids") and not e.get("removed_at") and not foreign(e)
-                and all(e.get(k) for k in APPROVAL_FIELDS)
+                and all(e.get(k) for k in APPROVAL_FIELDS) and exception_live(e)
                 and (gate == "full_regression" or e.get("follow_up") or e.get("no_follow_up"))
                 for e in self.doc.get("exceptions") or []):
             need = WAIVER_NEEDS_PASS.get(gate)
@@ -457,7 +458,7 @@ def pr_body_problem(doc: dict, body: str | None) -> str:
 def _waived_suite_gates(doc: dict) -> list[str]:
     names = []
     for rec in (doc.get("exceptions") or []) + [a for a in doc.get("approvals") or [] if a.get("action") == "gate_exception"]:
-        if rec.get("removed_at") or foreign(rec):
+        if rec.get("removed_at") or foreign(rec) or not exception_live(rec):
             continue
         gate = rec.get("gate")
         if gate in ("system_tests", "full_regression") and gate not in names:
@@ -472,7 +473,7 @@ def waivers_without_follow_up(doc: dict) -> list[str]:
     """token_budget is a decision to keep spending, not a finding that ships: nothing to follow up."""
     out = [k.get("id", "?") for k in doc.get("known_limitations") or [] if not (k.get("follow_up") or k.get("no_follow_up"))]
     for rec in (doc.get("exceptions") or []) + [a for a in doc.get("approvals", []) if a.get("action") == "gate_exception"]:
-        if rec.get("removed_at") or foreign(rec):
+        if rec.get("removed_at") or foreign(rec) or not exception_live(rec):
             continue
         if rec.get("gate") != "token_budget" and not (rec.get("follow_up") or rec.get("no_follow_up")):
             out.append(f"exception on {rec.get('gate') or rec.get('action', '?')}")
@@ -701,7 +702,7 @@ def standing_gates(doc: dict) -> set[str]:
 def _required_gates(ctx: Ctx, res: Result, rule: str = "MAN-012") -> None:
     excepted = {e.get("gate") for e in ctx.doc.get("exceptions", [])
                 if all(e.get(k) for k in APPROVAL_FIELDS) and not e.get("test_ids") and not e.get("removed_at")
-                and not foreign(e)}
+                and not foreign(e) and exception_live(e)}
     excepted |= standing_gates(ctx.doc)
     strict = set(ctx.tpl.get("no_silent_na", []))
     for name in ctx.tpl.get("required_gates", []):
@@ -994,6 +995,8 @@ def transition(manifest_path: str, to_state: str) -> Result:
             res.add("COV-010", BLOCK, gap, remediation="record the coverage numbers on the base before design")
     from . import packets
     packets.enforce(manifest_path, to_state, doc, res)
+    from . import brief
+    brief.on_transition(manifest_path, doc, to_state, res)
     return res.finish()
 
 

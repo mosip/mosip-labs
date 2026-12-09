@@ -118,9 +118,10 @@ def _require_reproduction(manifest_path: str, res: Result) -> None:
 
 
 def _has_exception(doc: dict, gate: str) -> bool:
+    from .exceptions import live
     from .manifest import foreign
     return any(e.get("gate") == gate and all(e.get(k) for k in APPROVAL_FIELDS) and not e.get("test_ids")
-               and not e.get("removed_at") and not foreign(e)
+               and not e.get("removed_at") and not foreign(e) and live(e)
                for e in doc.get("exceptions") or [])
 
 

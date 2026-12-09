@@ -17,7 +17,7 @@ commit/push, so a chat cannot pass for a done SDLC. [Why ADLC Framework on Curso
 
 | | |
 |---|---|
-| Version | `0.8.7` (see `VERSION`) |
+| Version | `1.3.0` (see `VERSION`) |
 | Design | `../AI_Engineering_Agent_Full_SDLC_Implementation_Blueprint_v2.1.html` (authoritative) and `../AI_Engineering_Agent_Full_SDLC_Updated_Plan_v1.3.html` |
 | Lineage | Copied from the SDET Architect Assistant 0.2.0. Its proven workflow is the `test-automation` task type and the `agents/qa/` specialty |
 | Pilots | **PILOT-001** (test automation): [mosip/pre-registration#1088](https://github.com/mosip/pre-registration/pull/1088) · **PILOT-002** (bug fix MOSIP-38854): [mosip/pre-registration#1089](https://github.com/mosip/pre-registration/pull/1089) |
@@ -262,6 +262,7 @@ fails to run (e.g. PyYAML missing), shell and write actions ask the user instead
 - [What's new in 0.8.0](#whats-new-in-080)
 - [Why ADLC Framework on Cursor or Claude](#why-adlc-framework-on-cursor-or-claude)
 - [How you start it (Cursor, Claude or terminal)](#how-you-start-it-cursor-claude-or-terminal)
+- [1.3.0: handoff, a bug list, and an optional screen](#130-handoff-a-bug-list-and-an-optional-screen)
 1. [What it is (and is not)](#1-what-it-is-and-is-not)
 2. [Architecture](#2-architecture)
 3. [The workflow](#3-the-workflow)
@@ -295,6 +296,8 @@ ADLC Framework is two layers. They are not started the same way.
 
 There is **no** command that walks Story → tests → PR by itself. `python -m adlc start --id` only prints the next `manifest --to` (conductor). You start the crew by talking to Cursor or Claude Code. The terminal sets up the machine and enforces the gates.
 
+`adlc ui` is optional. It opens a local screen on the same task folder. Cursor and Claude keep the same flow if you never run it. Hooks and session start do not open that screen.
+
 ```mermaid
 flowchart LR
   T["1 · Terminal once<br/>pip · pytest · adlc tools<br/>install.py --platform …"]
@@ -309,7 +312,7 @@ flowchart LR
 | **Cursor** | **Yes** | Open the folder that has the module clones. One message with the story or bug (templates in Quick start). The installed rule (`.cursor/rules/adlc.mdc`) is the orchestrator. Cursor has no subagents: each specialist contract is played in turn; fresh-context review is a **new chat**. | Fail-closed hooks: commit / push / `gh pr create` denied until COMMIT_PR gates pass. Force-push, `--no-verify`, hard reset, stash, branch delete, PR merge, production deploy always denied. |
 | **Claude Code** | **Yes** | Same request in that folder. The skill (`.claude/skills/adlc/`) is the orchestrator; specialists are `adlc-*` subagents. Fresh-context review is a **new subagent**. | Same `adlc guard` policy via `.claude/settings.json` `PreToolUse` + `permissions.deny`. Subagent tool allow-lists still apply. |
 | **Another AI tool** | **Yes, if it loads the entry** | Install `--platform generic` (or paste `.adlc/ENTRY.md`). Describe the work the same way. | Git `pre-commit` / `commit-msg` / `pre-push` call `adlc guard`. They cannot see `--no-verify` (git skips hooks); never use it. Prefer Cursor or Claude hooks as well when the tool has them. |
-| **Terminal** | **No** | One-time setup and on-demand checks: `pip install`, `pytest`, `python -m adlc tools`, `cold-start`, `task list/status/resume/new/start`, `manifest`, `guard`, `run` / `evidence`. You can also `git commit` yourself. | Validators and git hooks still run. `adlc start` / `task start` is a conductor over `tasks/*/task-manifest.json`; it does not walk the crew. |
+| **Terminal** | **No** | One-time setup and on-demand checks: `pip install`, `pytest`, `python -m adlc tools`, `cold-start`, `task list/status/resume/new/start`, `manifest`, `guard`, `run` / `evidence`, `queue`, and the optional `ui`. You can also `git commit` yourself. | Validators and git hooks still run. `adlc start` / `task start` is a conductor over `tasks/*/task-manifest.json`; it does not walk the crew. `adlc ui` is a screen on the same folder. |
 
 **Typical path for a MOSIP story**
 
@@ -322,6 +325,94 @@ flowchart LR
 4. **Rails:** if the model skips `adlc manifest`, the hook or git hook still refuses the commit or push.
 
 Install **one** platform adapter on the workspace you actually use (Cursor *or* Claude). Add `--platform generic` as well if you want git hooks in the module repo so a commit from any tool (or a human) hits the same rails.
+
+---
+
+## 1.3.0: handoff, a bug list, and an optional screen
+
+Cursor and Claude remain the way a task is done. The commands below record the same gates and the same approvals. A task recorded before 1.3.0 is not held to the handoff. Rule text is in [CHANGELOG.md](CHANGELOG.md).
+
+### Handoff and facts
+
+A task on 1.3.0 writes `packets/HANDOFF.md` before it leaves a state, except the first leave from INTAKE. The file has seven sections: Objective, Done, Decisions, Files, Checks, Open, Next, and it names the current state (HND-001). `adlc status` prints that handoff and a facts block: repo, branch, approved paths, and the approvals on record (STS-004, HND-003).
+
+```bash
+adlc status
+adlc housekeeping --id <id>          # missing handoff, a finding with no later home, missing usage.json
+```
+
+At PR closeout the handoff blocks. A finding with no later home, and a missing `usage.json`, warn (CLS-001).
+
+### An exception stays as it was approved
+
+An exception stores `bound_sha256` of the fields that grant it. A later edit of those fields does not apply until a person records the exception again. A record written before 1.3.0, with no hash, still applies.
+
+### Frozen files
+
+`.adlc/module.yaml` may list `frozen` globs. A write to a matching file that already exists on the task's base commit is refused (GRD-022), including inside `approved_paths`. A file this branch added stays editable. The way through is a live exception on gate `frozen_file` whose scope names the path.
+
+### Habits and a ledger
+
+`adlc usage` counts whole-file reads and shell writes. Either count above zero is a warning (USE-020). It does not block. `adlc usage --ledger` sums `usage.json` across tasks into weighted tokens and model names, with no message text (USE-021). It does not add a second token cap.
+
+### Optional screen
+
+`adlc ui` opens `http://127.0.0.1:8765/` on this machine. The page lists tasks, shows what blocks the next move, and records an approval or a transition through the same commands a terminal would run. It listens on this machine only. The screen uses the MOSIP mark, the wave, and the navy and orange colors from the identity deck.
+
+Hooks, session start, Cursor, and Claude do not open it. Leave it closed and the crew runs as before. The screen cannot mark a gate passed, and it cannot commit, push, or open a pull request on its own.
+
+```bash
+adlc ui                 # print the address and open a browser
+adlc ui --no-open       # print the address only
+adlc ui --port 8765
+```
+
+### A list of Jira bugs
+
+One Jira is one task and one pull request. The queue does not walk the crew, does not approve commit, push, or the pull request, and does not move a workflow state.
+
+```bash
+adlc queue add --repo <clone> --base upstream/develop \
+    --jira MOSIP-10 --jira https://mosip.atlassian.net/browse/MOSIP-11
+adlc queue status
+adlc queue pr --url https://github.com/<org>/<repo>/pull/<n>
+adlc queue next
+adlc queue park --id MOSIP-10 --reason "waiting on a reproduction"
+adlc queue resume --id MOSIP-10
+```
+
+| Command | What it does |
+|---|---|
+| `queue add` | Creates one `bug-fix` task per key or `/browse/` URL. `--fast` uses `bug-fix-fast` when the cause is already confirmed. The first bug is current. |
+| `queue status` | Prints current, open, parked, and done, plus the shared repo note (QUE-008). |
+| `queue pr --url` | Stores that pull request on the current task. The URL is `https://…/pull/<n>`. No approval is recorded. |
+| `queue next` | When the current bug has a pull request, marks it done in the queue and makes the next open bug current. Prints `adlc start --id <key>`. |
+| `queue park` | Parks the current bug. The next bug stays open. |
+| `queue resume` | Makes a parked bug current again. |
+
+A bug whose outcome is blocked, whose state is `WAITING_FOR_USER` or `S_ESCALATE`, or whose recorded gate is FAIL, is parked. The queue stops there (QUE-004). Resume that bug after the person answers. The next bug does not start while one is parked.
+
+Each bug still needs its own branch, after the person approves the base branch:
+
+```bash
+adlc task worktree --id MOSIP-11 --base upstream/develop --branch bug/MOSIP-11
+```
+
+Then open that worktree in Cursor or Claude and play the bug the same way as a single bug-fix. When `gh pr create` has printed a URL, record it with `queue pr` and the following bug becomes current.
+
+### The same repository is read once
+
+Every queued bug gets `packets/REPO.md`. `adlc status` prints it in the facts block.
+
+| Situation | What the bug reads |
+|---|---|
+| `.adlc/development/local-context.md` already exists | Every bug in the list starts there and opens only the files that Jira names. None of them run `adlc discover` or walk the tree. |
+| That file is missing | The first bug may run `adlc discover` once. That writes the shared note. Later bugs reuse it. |
+| HEAD has moved since the note | The queue warns once (QUE-008). Refresh `local-context.md`, then the rest of the queue reuses the new note. |
+
+Reproduction, tests, and gates for that bug still run. The shared note replaces a second reading of the same build, layout, and test setup.
+
+The queue file is `.adlc-work/bug-queue.json` (or beside the tasks directory when `ADLC_TASKS` points somewhere else). It records the order, which bug is current, which are parked, the repo path, and the commit the note was taken at.
 
 ---
 
@@ -928,6 +1019,7 @@ flowchart TB
 | `evals` | EVAL-001..005 | frozen `automated_by` nodeids; `--pack frozen` needs `expected-outcomes/` |
 | `cold-start` | CS-001..005 | new-machine kit (frozen pack, adapters, synthetic `--apply`, CI spec jobs) |
 | `task` | TSK-001..013 | `new --repo`, `--tracker-url`, `--from-jira`, `--no-ticket <reason>`, `--inherit`. `worktree` cuts a branch; `checkout_mode: in_place` or approval `worktree_exception` stays in the clone and close does not remove it. `export`/`import`; `start` is a conductor |
+| `queue` | QUE-001..008 | `add --jira <key-or-/browse/-url>` (repeat for a list) creates one `bug-fix` task each; `--fast` is `bug-fix-fast`. `pr --url` stores the pull request, then `next` makes the following bug current. A blocked bug is parked and the next does not start. Later bugs read `packets/REPO.md` and `.adlc/development/local-context.md` instead of discovering the repository again. No commit, push, or pull-request approval, and no state change |
 | `migration` | MIG-001..004 | upgrade/rollback and release/revoke pairs; released scripts immutable; destructive statements flagged |
 | `regression` | REG-001..010 | base vs branch from TestRig full reports, DSL TestRig scenario reports (`Scenario_<n>`; another `DSL-<env>-<level>` blocks) or surefire XML; pass-to-fail and failing new tests block; one report per language is paired by `<env>-<module>-<lang>` and a missing branch run blocks (REG-009); `--out` copies the compared reports into the task; `--baseline-from-user --approver` reuses the user's base run (REG-010); `--manifest` honours deferrals |
 | `regression-decision` | RGD-001..004 | the user's one decision: `--waive` (no code change / user waiver), `--fix` (approval `regression_fix`), `--defer --bug <KEY>` (one exception for every break + raised defect) |
@@ -1087,6 +1179,8 @@ Without `--transcript` or `usage_transcripts`, the meter reads every `~/.claude/
 `$CLAUDE_CONFIG_DIR`) for the clone and its `.adlc-work` worktrees written since `started_at`, so a task that spans
 sessions is covered. `usage.md` also has a **By agent** table (main = orchestrator) with each one's peak context.
 
+`adlc usage` also counts whole-file reads and shell writes (USE-020, a warning, not a block). `adlc usage --ledger` writes `usage-ledger.json` beside the tasks directory: one row per task, weighted tokens and model names, no message text (USE-021). A list of bugs on one repository avoids a second tree walk by reusing `packets/REPO.md` and `.adlc/development/local-context.md`; see [1.3.0](#130-handoff-a-bug-list-and-an-optional-screen).
+
 ---
 
 ## 13. Task manifest
@@ -1099,10 +1193,13 @@ Each task has its own workspace, `<clone>/.adlc-work/tasks/<id>/`, inside the mo
 ├── .adlc/                         team memory (committed): module.yaml · development/ · qa/
 └── .adlc-work/                    local only (.git/info/exclude)
     ├── active-task                    which task the rails apply to
+    ├── bug-queue.json                 Jira list: order, current, parked, repo note commit
     ├── worktrees/<id>/                the branch checkout (and <id>-base for the base run)
     └── tasks/<id>/
         ├── task-manifest.json         state, ACs, gates, approvals, exceptions, defects
         ├── packets/<STATE>.md         what each specialist was given (≤ packet_max_chars)
+        ├── packets/HANDOFF.md         seven sections the next session is given (1.3.0)
+        ├── packets/REPO.md            shared repo note for a bug in a queue
         ├── evidence/
         │   ├── *.json + *.log          adlc run / regression records
         │   └── reports/<record>/       every report a run wrote, and the compared base/branch reports

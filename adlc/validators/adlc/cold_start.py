@@ -32,6 +32,11 @@ CI_NEEDLES = ("python -m pytest", "evals --pack frozen", "adapter", "cold-start"
 def _write(dir_path: Path, doc: dict, name: str = "task-manifest.json") -> str:
     p = dir_path / name
     p.write_text(json.dumps(doc), encoding="utf-8")
+    (dir_path / "packets").mkdir(exist_ok=True)
+    state = str(doc.get("current_state") or "")
+    sections = "\n\n".join(f"## {heading}\n\n{state}\n" for heading in
+                           ("Objective", "Done", "Decisions", "Files", "Checks", "Open", "Next"))
+    (dir_path / "packets" / "HANDOFF.md").write_text(sections, encoding="utf-8")
     return str(p)
 
 

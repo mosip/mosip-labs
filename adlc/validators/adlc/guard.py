@@ -18,12 +18,14 @@
   GRD-015  a specialist packet written by anything other than the subagent
   GRD-016  the orchestrator edits src or tests in place with sed (sed -i, or a redirect into src/test)
   GRD-017  a command sets ADLC_SUBAGENT or ADLC_REVIEWER itself (only the hook marks a subagent's call)
+  GRD-018  a command removes the hook's mark (env -u / unset / Remove-Item env: / = $null on ADLC_SUBAGENT or
+           ADLC_REVIEWER, or env -i before adlc): a subagent's call would pass as the main session's
   GRD-019  a task evidence record (.adlc-work/tasks/<id>/evidence/*.json) written by hand: Write/Edit, or a shell
            redirect / tee / Out-File / Set-Content from anything but adlc (records come from `adlc run`)
   GRD-020  a task session writes into ADLC Framework itself (Write/Edit, redirect, tee, sed -i, cp/mv); the session that
            works in the ADLC Framework checkout is not a task session for it
-  GRD-018  a command removes the hook's mark (env -u / unset / Remove-Item env: / = $null on ADLC_SUBAGENT or
-           ADLC_REVIEWER, or env -i before adlc): a subagent's call would pass as the main session's
+  GRD-021  the adversarial twin writes product code or an existing test
+  GRD-022  a write to a file that exists on the base branch and matches .adlc/module.yaml frozen
 
 The Cursor / Claude adapter runs this from a platform hook so the model cannot skip
 `adlc manifest` and still commit. Exit 0 PASS, 1 FAIL, 2 NOT_RUN.
@@ -793,6 +795,17 @@ def post_shell(manifest_path: str, cwd: str | None = None) -> Result:
             path = line[3:].split(" -> ")[-1].strip().strip('"').replace("\\", "/") if len(line) > 3 else ""
             if not path:
                 continue
+            from .brief import frozen_reason
+            why = frozen_reason(doc, repo, path)
+            if why:
+                rule, msg = "GRD-022", why
+                key = f"{rule}|{_change_kind(line[:2])}|{path}"
+                now.add(key)
+                if key not in seen:
+                    res.add(rule, BLOCK, msg, path=path,
+                            remediation="leave the base file; a new file on this branch is free. "
+                                        "A person records an exception on gate frozen_file whose scope names the path")
+                continue
             if granted(path):                      # a recorded scope_change names it (B80)
                 continue
             if os.environ.get("ADLC_ROLE") == "adversarial-twin":
@@ -877,6 +890,13 @@ def _check_write(path: str, manifest_path: str | None = None, cwd: str | None = 
         doc = _load(manifest_path)
     except (OSError, json.JSONDecodeError) as e:
         res.add("GRD-001", BLOCK, f"cannot read task manifest: {e}")
+        return res.finish()
+    from .brief import frozen_reason
+    why = frozen_reason(doc, cwd or "", rel)
+    if why:
+        res.add("GRD-022", BLOCK, why, path=rel,
+                remediation="leave the base file; a new file on this branch is free. "
+                            "A person records an exception on gate frozen_file whose scope names the path")
         return res.finish()
     approved = doc.get("scope", {}).get("approved_paths") or []
     grants = [a for a in doc.get("approvals", []) if a.get("action") == "scope_change"

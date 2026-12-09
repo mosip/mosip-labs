@@ -184,8 +184,9 @@ def _full_regression(r: Repo) -> Result:
 
 
 def _open_exception(doc: dict, gate: str) -> bool:
+    from .exceptions import live
     return any(e.get("gate") == gate and not e.get("removed_at") and not e.get("test_ids") and not manifest.foreign(e)
-               and e.get("approver") and e.get("reason") and e.get("timestamp")
+               and e.get("approver") and e.get("reason") and e.get("timestamp") and live(e)
                for e in doc.get("exceptions") or [])
 
 

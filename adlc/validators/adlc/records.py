@@ -241,6 +241,14 @@ def packet_submit(path: str, state: str, agent: str, context_id: str) -> Result:
     if not agent or not context_id:
         res.add("REC-001", BLOCK, "pass --agent and --context-id")
         return res.finish()
+    if state == "HANDOFF":
+        from .brief import handoff_problems
+        problems = handoff_problems(path, _load(path))
+        if problems:
+            res.add("HND-002", BLOCK, "; ".join(problems),
+                    remediation="packets/HANDOFF.md needs ## Objective, ## Done, ## Decisions, ## Files, "
+                                "## Checks, ## Open, ## Next, and the current state name")
+            return res.finish()
     body = text.split("\n## Orchestrator notes", 1)[0]
     digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
     doc = _load(path)
@@ -473,6 +481,9 @@ def approval_add(path: str, action: str, approver: str, reason: str, scope: str,
     if gates:
         rec["gates"] = gates
         rec["task_id"] = doc.get("task_id")
+    if exception:
+        from .exceptions import bind
+        bind(rec)
     doc.setdefault("exceptions" if exception else "approvals", []).append(rec)
     return _save(path, doc, res,
                  f"{'exception' if exception else 'approval'} {gate if exception and gate else action} by {approver} "
@@ -508,6 +519,8 @@ def defer_gates(path: str, gates: list[str], to_task: str, by: str, reason: str)
         exc.append({"action": "gate_exception", "approver": by, "approver_type": "human", "reason": reason,
                     "scope": f"{g} of {doc.get('task_id')}, verified by {to_task}", "timestamp": now, "gate": g,
                     "follow_up": to_task, "deferred_to": to_task})
+        from .exceptions import bind
+        bind(exc[-1])
     return _save(path, doc, res, f"deferred {', '.join(gates)} to {to_task} by {by}")
 
 
@@ -1010,4 +1023,9 @@ def status(path: str, closed: bool = False) -> Result:
     lines.append("gaps for the next move: " + ("; ".join(manifest.gaps(path)) or "none"))
     lines.append("`adlc manifest <m> --next` lists every precondition of each move")
     res.add("STS-001", INFO, "\n    ".join(lines))
+    from . import brief
+    res.add("STS-004", INFO, brief.facts(doc, path))
+    handed = brief.handoff_text(path)
+    if handed:
+        res.add("HND-003", INFO, handed)
     return res.finish()

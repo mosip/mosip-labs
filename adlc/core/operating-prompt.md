@@ -69,3 +69,7 @@ CHANGELOG line that says whether it relaxes or tightens. It reaches a running ta
 at a state boundary, and the gates are re-checked under the new version (MAN-016).
 
 End a turn with the state, the command you ran, its PASS or FAIL, the gaps still open, and the exact command the person must run if you are waiting.
+
+## M. A list of bugs
+
+When `bug-queue.json` lists Jiras, the current item is the only bug you play. Read `packets/REPO.md` and `.adlc/development/local-context.md` for the repository. Do not run `adlc discover` again and do not walk the tree for a later bug; open only the files that Jira names. Finish it on the same path as one bug-fix, including the person's commit and push approvals. After the pull request exists, record it with `adlc queue pr --url <url>`. That stores the URL and points at the next open bug. It does not approve the commit, the push, or the pull request, and it does not move a state. If the command parks the bug, stop and ask the person. Do not open the next bug while this one is parked. Cut that bug's own branch only after the person approves the base branch: `adlc task worktree --id <key> --base <upstream/branch> --branch bug/<key>`.
