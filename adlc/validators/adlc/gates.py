@@ -26,7 +26,7 @@ from . import (branch, branch_env, change_scope, ci_coverage, coding_standards, 
                onboarding, requirement_clarity, requirement_fit, robustness, secrets_scan, systest, test_integrity,
                traceability)
 from .freshness import BOUND, branch_head, checkout_heads, digest, tree_name
-from .gitio import changed_files, head, rename_sources
+from .gitio import changed_files, changed_or_wide, head, rename_sources
 from .result import BLOCK, INFO, WARN, Result
 
 def _token_budget(manifest_path: str) -> Result:
@@ -83,11 +83,22 @@ def _coding_standards(r: Repo) -> Result:
 
 
 def _secrets(r: Repo) -> Result:
-    """Score only the lines this change added (a moved file is diffed against its source); a new file is all added."""
+    """Score only the lines this change added (a moved file is diffed against its source); a new file is all added.
+
+    When the diff cannot be read, score every tracked file. An empty list would hide a secret.
+    """
     root = Path(r.path)
+    try:
+        mode, changed, why = changed_or_wide(r.path, r.base)
+    except (RuntimeError, OSError) as exc:
+        return Result.not_run("secrets", f"changed files could not be listed: {exc}")
+    if mode == "wide":
+        res = secrets_scan.run(list(changed), r.path, allowlist=_secrets_allow(r), lines=None)
+        res.add("SLC-002", INFO, f"changed files could not be read ({why}); scanned tracked and untracked files")
+        return res.finish()
     renames = rename_sources(root, r.base)
     files, lines = [], {}
-    for f, st in changed_files(r.path, r.base).items():
+    for f, st in changed.items():
         if st == "D":
             continue
         files.append(f)
@@ -95,8 +106,12 @@ def _secrets(r: Repo) -> Result:
         if not added and st == "A":
             continue                       # untracked: not in git diff, so every line is new
         lines[f] = added
+    return secrets_scan.run(files, r.path, allowlist=_secrets_allow(r), lines=lines)
+
+
+def _secrets_allow(r: Repo) -> str | None:
     allow = r.task_dir / "evidence" / "secrets-allow.txt"
-    return secrets_scan.run(files, r.path, allowlist=str(allow) if allow.is_file() else None, lines=lines)
+    return str(allow) if allow.is_file() else None
 
 
 def _reports_under(root: Path) -> list[Path]:

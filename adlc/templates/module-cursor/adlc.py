@@ -96,13 +96,24 @@ def _git(*args: str, cwd: Path | None = None, timeout: int = 60) -> subprocess.C
 
 
 def exclude_local_files() -> None:
+    """Keep local ADLC files out of git. Once both lines are in exclude, skip git on later hook calls."""
+    needed = (".cursor/adlc.local.json", ".adlc-work/")
+    git_path = REPO / ".git"
+    if git_path.is_dir():
+        exclude = git_path / "info" / "exclude"
+        try:
+            have = exclude.read_text(encoding="utf-8").splitlines() if exclude.is_file() else []
+        except OSError:
+            have = []
+        if all(p in have for p in needed):
+            return
     try:
         common = _git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=REPO, timeout=10).stdout.strip()
         if not common:                                  # not a git repository: nothing to exclude from
             return
         ex = Path(common) / "info" / "exclude"
         have = ex.read_text(encoding="utf-8").splitlines() if ex.is_file() else []
-        add = [p for p in (".cursor/adlc.local.json", ".adlc-work/") if p not in have]
+        add = [p for p in needed if p not in have]
         if add:
             ex.parent.mkdir(parents=True, exist_ok=True)
             with ex.open("a", encoding="utf-8") as f:
@@ -160,7 +171,36 @@ def core(cfg: dict) -> tuple[Path | None, str]:
         lock.unlink(missing_ok=True)
 
 
+def _hook_in_process(path: Path, hook_args: list[str], stdin: str | None) -> subprocess.CompletedProcess:
+    """Run the real hook package in this process. A second Python start was paid on every read, edit, and shell call."""
+    import io
+
+    stdout, stderr = io.StringIO(), io.StringIO()
+    old_in, old_out, old_err = sys.stdin, sys.stdout, sys.stderr
+    code = 1
+    try:
+        sys.stdin = io.StringIO(stdin or "")
+        sys.stdout, sys.stderr = stdout, stderr
+        validators = str(path / "validators")
+        if validators not in sys.path:
+            sys.path.insert(0, validators)
+        from adlc.hook import main as hook_main
+        returned = hook_main(list(hook_args))
+        code = returned if isinstance(returned, int) else 0
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+    except Exception as exc:
+        stderr.write(str(exc))
+        code = 1
+    finally:
+        sys.stdin, sys.stdout, sys.stderr = old_in, old_out, old_err
+    return subprocess.CompletedProcess(["hook", *hook_args], code, stdout.getvalue(), stderr.getvalue())
+
+
 def run_core(path: Path, args: list[str], stdin: str | None = None) -> subprocess.CompletedProcess:
+    # The test double is a single script. The real core is a package: stay in this process for hooks.
+    if args[:1] == ["hook"] and (path / "validators" / "adlc" / "hook.py").is_file():
+        return _hook_in_process(path, args[1:], stdin)
     return subprocess.run([sys.executable, "-X", "utf8", str(path / "validators" / "adlc_cli.py"), *args],
                           input=stdin, capture_output=True, text=True, encoding="utf-8", cwd=str(REPO))
 

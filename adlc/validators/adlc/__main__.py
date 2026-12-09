@@ -293,6 +293,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--quiet", dest="obs_quiet", type=float, default=90, help="seconds without a new turn")
     p.add_argument("--poll", dest="obs_poll", type=float, default=15)
     p.add_argument("--start", dest="obs_start", action="store_true", help="print the command that opens the watcher")
+    p.add_argument("--scaffold", dest="obs_scaffold",
+                   help="write a failing test for each rule id that appears twice in the transcript")
+    p = sub.add_parser("run-bind", help="a PASS on a run gate must cite an adlc run record whose log hash matches")
+    p.add_argument("--manifest", required=True)
+    p = sub.add_parser("rehearse", help="a hard dependency with a contract must have a bound passing consumer run")
+    p.add_argument("--manifest", required=True)
     p = sub.add_parser("service", help="start a background service and wait for its ready URL; health; stop; list")
     p.add_argument("svc_action", choices=["start", "health", "stop", "list"])
     p.add_argument("--name", dest="svc_name"); p.add_argument("--cwd", dest="svc_cwd")
@@ -353,6 +359,20 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--from-jira", dest="from_jira", help="for new: Jira issue URL")
     p.add_argument("--no-ticket", dest="no_ticket", help="for new: reason there is no ticket")
     p.add_argument("--inherit", dest="inherit_from", help="for new: copy the base-branch and worktree approvals from this task id (nothing else)")
+    p = sub.add_parser("slices", help="units, pace, workflow pin, rewind, and derived links")
+    p.add_argument("action", choices=["plan", "reset", "next", "approve", "pace", "revise", "accept", "finding",
+                                      "sensor", "links", "section", "rewind", "accept-workflow", "check"])
+    p.add_argument("--manifest")
+    p.add_argument("--units", help="U1,U2:U1,U3:U1+U2")
+    p.add_argument("--id", dest="slice_id")
+    p.add_argument("--mode", choices=["continue", "each"])
+    p.add_argument("--text", default="")
+    p.add_argument("--repo")
+    p.add_argument("--base")
+    p.add_argument("--packet")
+    p.add_argument("--heading")
+    p.add_argument("--to", dest="rewind_to")
+    p.add_argument("--note", default="")
     p = sub.add_parser("status", help="state, repair attempts left, legal moves, open approvals")
     p.add_argument("status_task", nargs="?", help="task id or manifest path; default: the active task")
     task_arg(p)                           # B161: `status --id X` / `--manifest m` work like every other task command
@@ -686,6 +706,12 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "observe":
             from .observe import main_observe
             return main_observe(a)
+        elif a.cmd == "run-bind":
+            from . import runbind
+            res = runbind.run(a.manifest)
+        elif a.cmd == "rehearse":
+            from . import rehearse
+            res = rehearse.run(a.manifest)
         elif a.cmd == "service":
             from . import service
             if a.svc_action == "list":
@@ -756,6 +782,10 @@ def main(argv: list[str] | None = None) -> int:
             res = task.run(a.action, a.task_id, a.task_type, getattr(a, "task_out", None), getattr(a, "task_from", None),
                            a.task_base, a.task_branch, a.task_repos, a.task_report, getattr(a, "tracker_url", None),
                            getattr(a, "inherit_from", None), getattr(a, "from_jira", None), getattr(a, "no_ticket", None))
+        elif a.cmd == "slices":
+            from . import slices
+            res = slices.run(a.action, a.manifest, units=a.units, unit_id=a.slice_id, mode=a.mode, text=a.text,
+                             repo=a.repo, base=a.base, packet=a.packet, heading=a.heading, to=a.rewind_to, note=a.note)
         elif a.cmd in ("status", "review", "approval", "limitation", "tracker", "ac", "scope", "decision", "decide", "packet", "refs",
                        "fresh-review", "as-built",
                        "results", "impl", "triage", "input-readiness", "quality-gate", "paths", "batch", "test-plan"):

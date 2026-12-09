@@ -19,6 +19,31 @@ def top(repo: str | Path) -> Path:
     return Path(git(repo, "rev-parse", "--show-toplevel").strip())
 
 
+def _git_z(repo: str | Path, *args: str) -> tuple[int, list[str]]:
+    """NUL-separated git paths. A non-zero status means the list could not be read."""
+    proc = subprocess.run(["git", "-C", str(repo), *args, "-z"], capture_output=True)
+    paths = [item for item in proc.stdout.decode("utf-8", "surrogateescape").split("\0") if item]
+    return proc.returncode, paths
+
+
+def changed_or_wide(repo: str | Path, base: str) -> tuple[str, dict[str, str], str]:
+    """`files` and the diff, or `wide` and every tracked and untracked path when the diff cannot be read.
+
+    An unknown change list is not an empty change. If the file list itself cannot be read, this raises.
+    """
+    try:
+        return "files", changed_files(repo, base), ""
+    except (RuntimeError, OSError) as exc:
+        code, tracked = _git_z(repo, "ls-files")
+        other_code, others = _git_z(repo, "ls-files", "--others", "--exclude-standard")
+        if code != 0 or other_code != 0:
+            raise RuntimeError(f"changed files could not be listed: {exc}") from exc
+        files = {path: "M" for path in tracked}
+        for path in others:
+            files.setdefault(path, "A")
+        return "wide", files, str(exc)
+
+
 def changed_files(repo: str | Path, base: str) -> dict[str, str]:
     """Working tree (committed + uncommitted + untracked) vs base: repo-relative path -> A|M|D|R."""
     root = top(repo)

@@ -9,6 +9,31 @@ because Claude Code updates an installed plugin only when that version changes. 
   changed for them.
 - **MAJOR**: a change that can break a task in progress (state machine, manifest schema). Finish or restart open tasks.
 
+## 1.2.0
+
+MINOR. A task can be split into units. A task that never plans units keeps the same path.
+
+- `adlc slices plan` records units and their dependencies. `next` starts one ready unit. The first unit runs alone.
+- After that unit is approved, `adlc slices pace --mode continue` moves on when dependencies are approved, or `--mode each` waits for `next` before every following unit.
+- Three `revise` calls on the active unit, then `accept` takes it as it is (SLC-006).
+- `finding` stores a note for another unit and does not spend a repair attempt (SLC-007).
+- A new task stores a hash of the workflow. A later change warns (SLC-005) until `adlc slices accept-workflow`.
+- `rewind --to STATE` clears gates owned by later states and moves those packets under `packets/superseded/`. It refuses a closed task, `FAILURE_TRIAGE`, and `S_ESCALATE`. `adlc slices reset` archives a started unit schedule so `plan` can replace it.
+- `links` derives requirement, unit, and file edges from the packets into `packets/links.md`, one section at a time. `section` prints one heading.
+- When a diff cannot be read inside a git repo, the secrets check scans tracked and untracked files (SLC-002). A directory that is not a git repo does not pass that scan.
+
+## 1.1.0
+
+MINOR. Five checks that make a pass harder to fake and a session harder to misuse. Tasks in progress keep
+their recorded gates; the new commands are `adlc run-bind` and `adlc rehearse`.
+
+- `adlc run` stores `log_sha256` of the log it captured. `adlc evidence` blocks when that hash does not match the log (EVD-024).
+- `adlc run-bind` blocks a PASS on build, unit, component, system, or dependency-security that does not cite a bound passing run (RB-001). A stopped run does not count. A gate refresh file counts when it names such a run.
+- `ADLC_ROLE=adversarial-twin` may add a new test and nothing else (GRD-021). It cannot edit an existing test. The role is `agents/qa/adversarial-twin.md`.
+- A shell command that copies a payload out of the manifest's untrusted text, or `packets/untrusted.txt`, is refused (TNT-001). A `cat` heredoc body is data. A shared `&&` fragment is not a copy.
+- `adlc observe <transcript> --scaffold <dir>` writes a failing test for each rule id that appears twice (OBS-003). It leaves a test file that is already there.
+- `adlc rehearse` blocks when a hard dependency names a `contract` and `evidence/rehearsal-<sha>.json` is not a bound passing run of that contract (RHR-001).
+
 ## 1.0.0
 
 MAJOR. Crewline is now the **ADLC Framework**. The name changes everywhere: the plugin, the folder, the CLI, the

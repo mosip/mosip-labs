@@ -81,6 +81,7 @@ agents:                                  # permission profile per agent (agents/
   code-reviewer:           analysis
   fresh-context-reviewer:  analysis
   failure-analyst:         analysis      # repair proposal only after diagnosis
+  adversarial-twin:        workspace-write   # a new test only; GRD-021 refuses product code and existing tests
   defect-analyst:          read-only     # drafts; never files
   devops-engineer:         workspace-write
   release-manager:         read-only

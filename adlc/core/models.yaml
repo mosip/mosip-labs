@@ -21,6 +21,7 @@ agents:
   testcase-reviewer: mid
   orchestrator: mid
   failure-analyst: small
+  adversarial-twin: top
   defect-analyst: small
 states:
   IMPACT_ANALYSIS: impact-analyst
