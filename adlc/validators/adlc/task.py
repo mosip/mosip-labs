@@ -60,7 +60,7 @@ def now_iso() -> str:
 
 def skeleton(task_id: str, task_type: str) -> dict:
     tpl = manifest.load_template(task_type) or {}
-    return {
+    doc = {
         "task_id": task_id,
         "adlc_version": version.current(),
         "task_type": task_type,
@@ -80,6 +80,8 @@ def skeleton(task_id: str, task_type: str) -> dict:
         "tracker": {},                      # INPUT_VALIDATION: linked, created on approval, or waived (MAN-017)
         "github": {"issue": None, "subtasks": [], "pull_request": None},
     }
+    from . import slices
+    return slices.attach(doc)
 
 
 def _load(task_id: str) -> tuple[Path | None, dict | None, str]:

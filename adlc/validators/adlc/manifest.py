@@ -340,6 +340,8 @@ def _semantic(doc: dict, res: Result) -> None:
     _tracker(doc, res, agents)
     _version_drift(doc, res)
     _foreign_records(doc, res)
+    from . import slices
+    slices.enforce(doc, res)
 
 
 def _tracker(doc: dict, res: Result, agents: set[str]) -> None:
@@ -1446,9 +1448,12 @@ def _refactor_smoke(manifest_path: str, doc: dict, res: Result) -> None:
         if not path or not base or not Path(path).is_dir():
             continue
         try:
-            from .gitio import changed_files
-            names = changed_files(path, base)
+            from .gitio import changed_or_wide
+            mode, names, _why = changed_or_wide(path, base)
         except (RuntimeError, OSError):
+            mode, names = "wide", {}
+        if mode == "wide":
+            touched = True
             continue
         if any(re.search(r"(?i)(security|exception|auth)", p) for p in names):
             touched = True

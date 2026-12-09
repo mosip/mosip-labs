@@ -19,6 +19,22 @@ def top(repo: str | Path) -> Path:
     return Path(git(repo, "rev-parse", "--show-toplevel").strip())
 
 
+def changed_or_wide(repo: str | Path, base: str) -> tuple[str, dict[str, str], str]:
+    """`files` and the diff, or `wide` and every tracked path when the diff cannot be read.
+
+    An unknown change list is not an empty change. The caller scans the wider set.
+    """
+    try:
+        return "files", changed_files(repo, base), ""
+    except (RuntimeError, OSError) as exc:
+        try:
+            listed = git(repo, "ls-files", check=False)
+        except (RuntimeError, OSError):
+            listed = ""
+        files = {path: "M" for path in listed.splitlines() if path}
+        return "wide", files, str(exc)
+
+
 def changed_files(repo: str | Path, base: str) -> dict[str, str]:
     """Working tree (committed + uncommitted + untracked) vs base: repo-relative path -> A|M|D|R."""
     root = top(repo)

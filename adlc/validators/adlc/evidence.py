@@ -40,6 +40,7 @@ made before 0.12.0 has no `dirty_paths`, so for it any change is stale, as befor
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -54,6 +55,15 @@ from .gitio import changed_files, dirty_paths, head, path_ignored, worktree_dige
 from .result import BLOCK, INFO, WARN, Result
 
 REQUIRED = ("command", "exit_code", "started_at", "commit", "worktree_digest", "log")
+
+
+def log_sha256(path: Path) -> str:
+    """Hash of the log bytes `adlc run` captured. A hand-typed record cannot match a log it did not produce."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 16), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 REPORT_GLOBS = ("**/testng-report/*.html", "**/testng-report/*.xml", "**/surefire-reports/TEST-*.xml",
                 "**/failsafe-reports/TEST-*.xml", "**/cucumber.json", "**/target/cucumber*.json")
 MAX_REPORT_FILES = 200
@@ -659,6 +669,10 @@ def capture(repo: str, out: str, command: list[str], report: str | None = None, 
     if kept:
         rec["reports"] = kept
         res.add("EVD-006", INFO, f"{len(kept)} report file(s) kept in {outp.resolve().parent / 'reports' / outp.stem}")
+    try:
+        rec["log_sha256"] = log_sha256(log)
+    except OSError:
+        pass
     outp.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
     res.inputs.update(record=str(outp), exit_code=rec["exit_code"])
     try:
@@ -864,4 +878,15 @@ def run(record: str, repo: str) -> Result:
         kept = key == "report" and any(Path(k).exists() for k in rec.get("reports") or [])
         if rec.get(key) and not Path(rec[key]).exists() and not kept:
             res.add("EVD-004", BLOCK, f"{key} {rec[key]} does not exist")
+    recorded = rec.get("log_sha256")
+    log_path = rec.get("log")
+    if recorded and log_path and Path(log_path).is_file():
+        try:
+            actual = log_sha256(Path(log_path))
+        except OSError as e:
+            res.add("EVD-024", BLOCK, f"cannot hash the log to check log_sha256: {e}", path=str(log_path))
+        else:
+            if actual != recorded:
+                res.add("EVD-024", BLOCK, "log_sha256 does not match the log bytes: the record is not this run",
+                        path=str(log_path), remediation="adlc run writes the hash; do not edit the record or the log")
     return res.finish()

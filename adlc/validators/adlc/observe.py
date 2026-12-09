@@ -201,6 +201,58 @@ def wait(session: str, quiet_s: float = 90, poll_s: float = 15, follow: bool = F
             return 0
 
 
+RULE_ID = re.compile(r"\b([A-Z]{2,5}-\d{3})\b")
+
+
+def repeated_rules(lines: list[str]) -> dict[str, int]:
+    """Rule ids that show up at least twice in user and tool-result text."""
+    counts: dict[str, int] = {}
+    for raw in lines:
+        turn = _conversation(raw)
+        if not turn:
+            continue
+        content = (turn.get("message") or {}).get("content")
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else (content or [])
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            text = block.get("text", "") if block.get("type") == "text" else _result_text(block)
+            if turn["type"] != "user" and block.get("type") != "tool_result":
+                continue
+            for rule in RULE_ID.findall(text or ""):
+                counts[rule] = counts.get(rule, 0) + 1
+    return {rule: n for rule, n in counts.items() if n >= 2}
+
+
+def scaffold(session: str, out_dir: str) -> Result:
+    """Write a failing test for each rule id the transcript repeats. The fix has to make that test pass."""
+    res = Result("observe", inputs={"session": session, "scaffold": out_dir})
+    tp = find(session)
+    if not tp:
+        res.add("OBS-001", BLOCK, f"no transcript for {session} under {PROJECTS}",
+                remediation="pass the session id from the work session, or the .jsonl path")
+        return res.finish()
+    repeated = repeated_rules(_lines(tp))
+    if not repeated:
+        res.add("OBS-004", INFO, "no rule id appears twice; nothing to scaffold")
+        return res.finish()
+    dest = Path(out_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    for rule, count in sorted(repeated.items()):
+        stem = rule.replace("-", "_").lower()
+        target = dest / f"test_observed_{stem}.py"
+        target.write_text(
+            f'"""OBS-003: {rule} appeared {count} times in {tp.name}.\n\n'
+            "Replace the assertion with the validator behavior that should have blocked this miss.\n"
+            "The test must fail before the fix and pass after it.\n"
+            '"""\n\n\n'
+            f"def test_{stem}_was_observed():\n"
+            f'    raise AssertionError("{rule} repeated {count} times; write the failing validator test, then the fix")\n',
+            encoding="utf-8")
+        res.add("OBS-003", INFO, f"wrote {target.name} for {rule} x{count}", path=str(target))
+    return res.finish()
+
+
 def start_command(session: str, root: Path | None = None) -> str:
     root = root or Path(__file__).resolve().parents[2]
     return (f'cd "{root}"\n'
@@ -209,6 +261,11 @@ def start_command(session: str, root: Path | None = None) -> str:
 
 
 def main_observe(a) -> int:
+    if getattr(a, "obs_scaffold", None):
+        res = scaffold(a.obs_session, a.obs_scaffold)
+        out = res.to_json() if a.json else res.to_text()
+        sys.stdout.buffer.write((out + "\n").encode("utf-8"))
+        return {"PASS": 0, "FAIL": 1}.get(res.status, 2)
     if a.obs_start:
         sys.stdout.buffer.write((start_command(a.obs_session) + "\n").encode("utf-8"))
         return 0
