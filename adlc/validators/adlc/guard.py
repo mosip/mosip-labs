@@ -734,6 +734,8 @@ def _specialist_packet(path: str) -> bool:
     if "/packets/refs/" in text or "/packets/decisions/" in text:
         return False
     name = text.rsplit("/", 1)[-1]
+    if name in {"HANDOFF.md", "REPO.md"}:
+        return False
     return "/packets/" in text and name.endswith(".md") and name[:-3].replace("-", "_").isupper()
 
 
@@ -754,6 +756,32 @@ def _seen_key(key: str) -> str:
     """A `.guard-post-seen` row in either form (raw porcelain code before B144, change kind after)."""
     parts = key.split("|", 2)
     return f"{parts[0]}|{_change_kind(parts[1])}|{parts[2]}" if len(parts) == 3 else key
+
+
+def _porcelain(repo: str) -> list[tuple[str, str]]:
+    """(status code, path) for each changed path, including a rename's source. NUL-separated so names with spaces stay whole."""
+    try:
+        out = subprocess.run(["git", "-C", repo, "status", "--porcelain", "-z"], capture_output=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    parts = out.stdout.decode("utf-8", "replace").split("\0")
+    rows: list[tuple[str, str]] = []
+    index = 0
+    while index < len(parts):
+        item = parts[index]
+        index += 1
+        if len(item) < 4:
+            continue
+        code, dest = item[:2], item[3:]
+        source = ""
+        if "R" in code or "C" in code:
+            source = parts[index] if index < len(parts) else ""
+            index += 1
+        for path in (source, dest):
+            path = path.strip().strip('"').replace("\\", "/")
+            if path:
+                rows.append((code, path))
+    return rows
 
 
 def post_shell(manifest_path: str, cwd: str | None = None) -> Result:
@@ -786,20 +814,12 @@ def post_shell(manifest_path: str, cwd: str | None = None) -> Result:
         repo = entry.get("path") or ""
         if not repo or not Path(repo).is_dir():
             continue
-        try:
-            out = subprocess.run(["git", "-C", repo, "status", "--porcelain"], capture_output=True, text=True,
-                                 encoding="utf-8", timeout=15)
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-        for line in out.stdout.splitlines():
-            path = line[3:].split(" -> ")[-1].strip().strip('"').replace("\\", "/") if len(line) > 3 else ""
-            if not path:
-                continue
+        for code, path in _porcelain(repo):
             from .brief import frozen_reason
             why = frozen_reason(doc, repo, path)
             if why:
                 rule, msg = "GRD-022", why
-                key = f"{rule}|{_change_kind(line[:2])}|{path}"
+                key = f"{rule}|{_change_kind(code)}|{path}"
                 now.add(key)
                 if key not in seen:
                     res.add(rule, BLOCK, msg, path=path,
@@ -809,7 +829,7 @@ def post_shell(manifest_path: str, cwd: str | None = None) -> Result:
             if granted(path):                      # a recorded scope_change names it (B80)
                 continue
             if os.environ.get("ADLC_ROLE") == "adversarial-twin":
-                kind = line[:2]
+                kind = code
                 if not test_path(path):
                     rule, msg = "GRD-021", f"shell change {path} is product code; the adversarial twin may only add a failing test"
                 elif "D" in kind or kind.strip() in {"M", "MM"}:
@@ -817,7 +837,7 @@ def post_shell(manifest_path: str, cwd: str | None = None) -> Result:
                 else:
                     rule = ""
                 if rule:
-                    key = f"{rule}|{_change_kind(line[:2])}|{path}"
+                    key = f"{rule}|{_change_kind(code)}|{path}"
                     now.add(key)
                     if key not in seen:
                         res.add(rule, BLOCK, msg, path=path,
@@ -829,7 +849,7 @@ def post_shell(manifest_path: str, cwd: str | None = None) -> Result:
                 rule, msg = "GRD-011", f"shell change {path} is outside scope.approved_paths"
             else:
                 continue
-            key = f"{rule}|{_change_kind(line[:2])}|{path}"
+            key = f"{rule}|{_change_kind(code)}|{path}"
             now.add(key)
             if key not in seen:                    # each change is reported once, not after every command (B80)
                 res.add(rule, BLOCK, msg, path=path)
@@ -892,7 +912,22 @@ def _check_write(path: str, manifest_path: str | None = None, cwd: str | None = 
         res.add("GRD-001", BLOCK, f"cannot read task manifest: {e}")
         return res.finish()
     from .brief import frozen_reason
-    why = frozen_reason(doc, cwd or "", rel)
+    target = Path(path)
+    if not target.is_absolute():
+        target = (Path(cwd) / target) if cwd else Path.cwd() / target
+    try:
+        target = target.resolve()
+    except OSError:
+        pass
+    repo = _git_top(target if target.is_dir() else target.parent)
+    frozen_repo, frozen_rel = cwd or "", rel
+    if repo is not None:
+        try:
+            frozen_rel = target.relative_to(repo).as_posix()
+            frozen_repo = str(repo)
+        except ValueError:
+            pass
+    why = frozen_reason(doc, frozen_repo, frozen_rel) if frozen_rel else ""
     if why:
         res.add("GRD-022", BLOCK, why, path=rel,
                 remediation="leave the base file; a new file on this branch is free. "

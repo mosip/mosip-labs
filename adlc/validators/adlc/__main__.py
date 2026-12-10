@@ -36,7 +36,7 @@ Development (any repository)
   python -m adlc resume        [<id>]                       # generate HANDOVER.md from the manifest; make the task active
   python -m adlc gates refresh [--id <id>] [--state <S> | --all] [--rerun]   # re-run and re-record gates a command decides
   python -m adlc queue            add --jira <url-or-key> [--jira ...] [--repo <clone>] [--base <ref>] [--fast]
-                                   | status | next | pr --url <pull-request-url> | park | resume
+                                   | status | next | pr --url <pull-request-url> | note | park | resume
   python -m adlc task              list | status --id <id> | resume --id <id> | new --type <type> --id <id>
                                        | activate --id <id> | deactivate | worktree --id <id> [--base <ref> --branch <name>]
                                        | export --id <id> --out <dir-or-zip> | import --from <dir-or-zip> [--id <id>]
@@ -363,7 +363,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-ticket", dest="no_ticket", help="for new: reason there is no ticket")
     p.add_argument("--inherit", dest="inherit_from", help="for new: copy the base-branch and worktree approvals from this task id (nothing else)")
     p = sub.add_parser("queue", help="one Jira bug after another; the next starts when this pull request is recorded")
-    p.add_argument("action", choices=["add", "status", "next", "pr", "park", "resume"])
+    p.add_argument("action", choices=["add", "status", "next", "pr", "note", "park", "resume"])
     p.add_argument("--jira", action="append", default=[], help="Jira key or /browse/ URL; repeat for the list")
     p.add_argument("--type", dest="queue_type", choices=["bug-fix", "bug-fix-fast"], default="bug-fix")
     p.add_argument("--fast", action="store_true", help="bug-fix-fast: the cause is already confirmed")

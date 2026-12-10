@@ -280,18 +280,66 @@ def _finished(src: str, last_at: dict[str, float], last_session: dict[str, str],
     return latest - last_at[src] > FINISHED_GAP_S
 
 
-def habit_counts(transcripts: list[str]) -> dict[str, int]:
-    """Whole-file reads and shell writes in a transcript. A warning, not a gate."""
-    reads = writes = 0
-    read_rx = re.compile(r'"name"\s*:\s*"Read"')
-    write_rx = re.compile(r"(?i)(\bsed\s+-i\b|\bcat\s*>|\btee\b|<<)")
+def _transcript_files(transcripts: list[str]) -> list[Path]:
+    """Session files plus their subagent transcripts, each path once."""
+    files: list[Path] = []
+    seen: set[str] = set()
     for item in transcripts:
+        p = Path(item)
+        candidates = [p]
+        sub = p.with_suffix("") / "subagents"
+        if sub.is_dir():
+            candidates += sorted(sub.glob("*.jsonl"))
+        for candidate in candidates:
+            try:
+                key = str(candidate.resolve())
+            except OSError:
+                key = str(candidate)
+            if key in seen:
+                continue
+            seen.add(key)
+            files.append(candidate)
+    return files
+
+
+def habit_counts(transcripts: list[str], start: float | None = None, end: float | None = None) -> dict[str, int]:
+    """Whole-file reads and shell writes in the same window as the token totals. A warning, not a gate.
+
+    A Read with offset or limit is a slice. A heredoc is not a write. Conversation text is not a command.
+    """
+    reads = writes = 0
+    write_rx = re.compile(r"(?i)(\bsed\s+-i\b|\bcat\s*>|\btee\b)")
+    lo = 0.0 if start is None else start
+    hi = float("inf") if end is None else end
+    for item in _transcript_files(transcripts):
         try:
-            text = Path(item).read_text(encoding="utf-8", errors="replace")
+            lines = item.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             continue
-        reads += len(read_rx.findall(text))
-        writes += len(write_rx.findall(text))
+        for line in lines:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if start is not None or end is not None:
+                try:
+                    at = _ts(str(event.get("timestamp") or ""))
+                except (ValueError, TypeError):
+                    continue
+                if not lo <= at <= hi:
+                    continue
+            msg = event.get("message") if isinstance(event.get("message"), dict) else {}
+            content = msg.get("content")
+            blocks = content if isinstance(content, list) else []
+            for block in blocks:
+                if not isinstance(block, dict) or block.get("type") != "tool_use":
+                    continue
+                data = block.get("input") if isinstance(block.get("input"), dict) else {}
+                if block.get("name") == "Read" and "offset" not in data and "limit" not in data:
+                    reads += 1
+                if block.get("name") == "Bash":
+                    command = re.sub(r"<<-?\s*['\"]?\w+['\"]?[\s\S]*", "", str(data.get("command") or ""))
+                    writes += len(write_rx.findall(command))
     return {"whole_reads": reads, "shell_writes": writes}
 
 
@@ -437,7 +485,7 @@ def report(manifest_path: str, transcripts: list[str], out: str | None = None) -
         if not any(m.get("label") == label or _ts(m.get("at") or h.get("at") or "") >= hat for m in marks):
             res.add("USE-009", BLOCK, f"no usage_mark for {label}: `manifest --apply` stamps it")
     _check_packets(manifest_path, budget, res)
-    habits = habit_counts(transcripts) if transcripts else {"whole_reads": 0, "shell_writes": 0}
+    habits = habit_counts(transcripts, start, end) if transcripts else {"whole_reads": 0, "shell_writes": 0}
     peak_n = max(peak.values()) if peak else 0
     if transcripts:
         level = WARN if habits["whole_reads"] or habits["shell_writes"] else INFO
@@ -578,7 +626,7 @@ def budget_exception(doc: dict) -> dict | None:
     """
     rows = [(i, e) for i, e in enumerate(doc.get("exceptions") or []) if isinstance(e, dict)
             and e.get("gate") == "token_budget" and not e.get("removed_at") and not e.get("test_ids")
-            and not e.get("inherited_from") and exception_live(e)
+            and not e.get("inherited_from") and exception_live(e, doc)
             and e.get("approver") and e.get("reason") and e.get("timestamp")]
     if rows:
         i, e = rows[-1]

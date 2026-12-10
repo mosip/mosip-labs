@@ -4,6 +4,7 @@
   python -m adlc queue status
   python -m adlc queue next
   python -m adlc queue pr --url <pull-request-url>
+  python -m adlc queue note
   python -m adlc queue park [--id <id>] [--reason <text>]
   python -m adlc queue resume [--id <id>]
 
@@ -23,6 +24,7 @@ queue stops. Cursor or Claude plays the current task.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from . import gitio, manifest, records, task, workspace
@@ -69,22 +71,45 @@ def _head(repo: str) -> str:
         return ""
 
 
-def _context_file(repo: str) -> Path | None:
+def _published_context(repo: str) -> Path | None:
     if not repo:
         return None
     path = Path(repo) / ".adlc" / "development" / "local-context.md"
     return path if path.is_file() else None
 
 
+def _draft_context(repo: str) -> Path | None:
+    """Where `adlc discover` writes the note before a person publishes it."""
+    if not repo:
+        return None
+    path = Path(repo) / ".adlc-work" / "onboarding" / ".adlc" / "development" / "local-context.md"
+    return path if path.is_file() else None
+
+
+def _context_file(repo: str) -> Path | None:
+    return _published_context(repo) or _draft_context(repo)
+
+
 def repo_note(repo: str, commit: str, later: bool) -> str:
     """What a bug in this queue is allowed to read before the ticket's own files."""
-    shared = _context_file(repo) is not None
-    if shared or later:
+    published = _published_context(repo) is not None
+    draft = _draft_context(repo)
+    if published:
         lead = ("Start from `.adlc/development/local-context.md` and this ticket. "
                 "Do not run `adlc discover` and do not walk the repository.")
+    elif draft is not None:
+        lead = (f"Read `{draft.as_posix()}`. Review it and publish it to `.adlc/development/local-context.md`. "
+                "Do not run `adlc discover` again and do not walk the repository.")
+    elif later:
+        lead = ("Discover already ran for an earlier bug. Its draft is "
+                "`.adlc-work/onboarding/.adlc/development/local-context.md`. "
+                "Publish that file to `.adlc/development/local-context.md`. "
+                "Do not run `adlc discover` again and do not walk the repository.")
     else:
         lead = ("`.adlc/development/local-context.md` is missing. Run `adlc discover` once for this repository. "
-                "Later bugs in this queue reuse that file and do not discover again.")
+                "It writes `.adlc-work/onboarding/.adlc/development/local-context.md`. "
+                "Review that draft and publish it to `.adlc/development/local-context.md`. "
+                "Later bugs reuse the published file and do not discover again.")
     lines = ["## Repo", lead, "Open only the files this Jira names."]
     if repo:
         lines.append(f"Repository: {repo}")
@@ -109,8 +134,13 @@ def reuse_line(doc: dict) -> tuple[str, str]:
     head = _head(repo)
     if noted and head and head != noted:
         return WARN, (f"shared repo note is for {noted[:12]}; HEAD is {head[:12]}. "
-                      "Refresh `.adlc/development/local-context.md` once, then the rest of the queue reuses it.")
-    where = ".adlc/development/local-context.md" if _context_file(repo) else "packets/REPO.md"
+                      "Refresh `.adlc/development/local-context.md`, then run `adlc queue note`.")
+    if _published_context(repo):
+        where = ".adlc/development/local-context.md"
+    elif _draft_context(repo):
+        where = ".adlc-work/onboarding/.adlc/development/local-context.md"
+    else:
+        where = "packets/REPO.md"
     return INFO, f"reuse {where} for this repository; do not discover or walk the tree again"
 
 
@@ -152,11 +182,49 @@ def _current(doc: dict) -> dict | None:
     return next((item for item in doc["items"] if item.get("status") == "current"), None)
 
 
-def _activate(task_id: str, res: Result) -> None:
+def _pin_root(repos: list[str] | None) -> None:
+    """Create, look up, and queue the tasks in one directory. An existing ADLC_TASKS wins."""
+    if os.environ.get("ADLC_TASKS"):
+        return
+    repo = next((item for item in (repos or []) if item), "")
+    if not repo:
+        return
+    try:
+        top = gitio.git(repo, "rev-parse", "--show-toplevel", check=False).strip()
+    except OSError:
+        return
+    if top:
+        os.environ["ADLC_TASKS"] = str(Path(top) / ".adlc-work" / "tasks")
+
+
+def _activate(task_id: str, res: Result) -> bool:
     activated = task.run("activate", task_id)
+    blocked = False
     for finding in activated.findings:
         if finding.severity == BLOCK:
             res.add("QUE-002", BLOCK, finding.message)
+            blocked = True
+    return activated.status == "PASS" and not blocked
+
+
+def _link_tracker(key: str, url: str, res: Result) -> bool:
+    """Store the parsed key and the original URL. A failed write stops the queue."""
+    path, task_doc = _manifest(key)
+    if path is None or task_doc is None:
+        res.add("QUE-002", BLOCK, f"no task for {key}")
+        return False
+    tracker = task_doc.get("tracker") or {}
+    stored = str(tracker.get("key") or "")
+    if stored == key and (tracker.get("url") or not url):
+        return True
+    task_doc["tracker"] = {"system": "jira", "key": key, "url": url or tracker.get("url") or "",
+                           "linked_at": task.now_iso()}
+    linked = records._save(str(path), task_doc, Result("queue-tracker"), f"tracker {key}")
+    if linked.status != "PASS":
+        message = next((f.message for f in linked.findings if f.severity == BLOCK), "tracker write failed")
+        res.add("QUE-002", BLOCK, message)
+        return False
+    return True
 
 
 def _worktree_hint(doc: dict, item: dict, res: Result) -> str:
@@ -182,10 +250,14 @@ def _promote(doc: dict, res: Result) -> Result:
         res.add("QUE-006", INFO, "no open bug is left")
         _save(doc)
         return res.finish()
+    previous = nxt["status"]
     nxt["status"] = "current"
     nxt["reason"] = ""
+    if not _activate(nxt["id"], res):
+        nxt["status"] = previous
+        _save(doc)
+        return res.finish()
     _save(doc)
-    _activate(nxt["id"], res)
     hint = _worktree_hint(doc, nxt, res)
     res.add("QUE-005", INFO,
             f"{nxt['id']} is current. Play it in Cursor or Claude: adlc start --id {nxt['id']}.{hint}")
@@ -195,6 +267,7 @@ def _promote(doc: dict, res: Result) -> Result:
 def add(jiras: list[str], task_type: str = "bug-fix", fast: bool = False,
         repos: list[str] | None = None, base: str | None = None) -> Result:
     res = Result("queue-add", inputs={"count": len(jiras or [])})
+    _pin_root(repos)
     chosen = "bug-fix-fast" if fast else task_type
     if chosen not in TYPES:
         res.add("QUE-001", BLOCK, f"type {chosen} is not a bug task; use bug-fix or bug-fix-fast")
@@ -219,30 +292,32 @@ def add(jiras: list[str], task_type: str = "bug-fix", fast: bool = False,
             return res.finish()
         key, url = parsed
         if any(item.get("id") == key for item in doc["items"]):
+            if not _link_tracker(key, url, res):
+                _save(doc)
+                return res.finish()
             res.add("QUE-003", INFO, f"{key} is already in the queue")
             continue
         _path, existing = _manifest(key)
         if existing is None:
-            created = task.run("new", key, chosen, repos=repos or None, from_jira=url or None)
+            created = task.run("new", key, chosen, repos=repos or None)
             if created.status != "PASS":
                 message = next((f.message for f in created.findings if f.severity == BLOCK), "task new failed")
                 res.add("QUE-002", BLOCK, message)
                 _save(doc)
                 return res.finish()
-            if not url:
-                path, task_doc = _manifest(key)
-                if path and task_doc is not None:
-                    task_doc["tracker"] = {"system": "jira", "key": key, "url": "", "linked_at": task.now_iso()}
-                    records._save(str(path), task_doc, Result("queue-tracker"), f"tracker {key}")
         else:
             res.add("QUE-003", INFO, f"{key} already has a task; added to the queue")
-        status = "current" if _current(doc) is None and not any(
-            item.get("status") == "current" for item in doc["items"]) else "open"
+        if not _link_tracker(key, url, res):
+            _save(doc)
+            return res.finish()
+        busy = any(item.get("status") in {"current", "parked"} for item in doc["items"])
+        status = "open" if busy else "current"
         doc["items"].append({"id": key, "jira": url or key, "key": key, "type": chosen, "status": status, "reason": ""})
         _write_note(key, repo, commit, later=len(doc["items"]) > 1)
+        if status == "current" and not _activate(key, res):
+            doc["items"][-1]["status"] = "open"
+            status = "open"
         res.add("QUE-005", INFO, f"{key} queued as {chosen} ({status})")
-        if status == "current":
-            _activate(key, res)
     _save(doc)
     return res.finish()
 
@@ -275,14 +350,14 @@ def advance() -> Result:
     if task_doc is None:
         res.add("QUE-002", BLOCK, f"no task for {cur['id']}")
         return res.finish()
+    why = _blocked(task_doc)
+    if why:
+        cur["status"] = "parked"
+        cur["reason"] = why
+        _save(doc)
+        res.add("QUE-004", BLOCK, f"{cur['id']} is parked ({why}). The next bug does not start")
+        return res.finish()
     if not _pull_request(task_doc):
-        why = _blocked(task_doc)
-        if why:
-            cur["status"] = "parked"
-            cur["reason"] = why
-            _save(doc)
-            res.add("QUE-004", BLOCK, f"{cur['id']} is parked ({why}). The next bug does not start")
-            return res.finish()
         res.add("QUE-003", INFO,
                 f"{cur['id']} is {task_doc.get('current_state')} and has no pull request. The queue stays here")
         severity, message = reuse_line(doc)
@@ -347,9 +422,27 @@ def resume(task_id: str | None = None) -> Result:
             row["status"] = "open"
     item["status"] = "current"
     item["reason"] = ""
+    if not _activate(item["id"], res):
+        item["status"] = "parked"
+        _save(doc)
+        return res.finish()
     _save(doc)
-    _activate(item["id"], res)
     res.add("QUE-005", INFO, f"{item['id']} is current again. adlc start --id {item['id']}")
+    return res.finish()
+
+
+def acknowledge() -> Result:
+    """Record that the person refreshed the shared note. Status does not move this commit on its own."""
+    res = Result("queue-note")
+    doc = _load()
+    repo = str(doc.get("repo") or "")
+    head = _head(repo)
+    if not head:
+        res.add("QUE-002", BLOCK, "pass --repo on queue add so the note can name a commit")
+        return res.finish()
+    doc["noted_commit"] = head
+    _save(doc)
+    res.add("QUE-008", INFO, f"shared repo note acknowledged at {head[:12]}")
     return res.finish()
 
 
@@ -362,6 +455,8 @@ def run(action: str, jiras: list[str] | None = None, task_type: str = "bug-fix",
         return status()
     if action == "next":
         return advance()
+    if action == "note":
+        return acknowledge()
     if action == "pr":
         recorded = record_pr(pr_url or "", task_id)
         if recorded.status != "PASS":

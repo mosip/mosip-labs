@@ -23,7 +23,7 @@ def test_the_page_lists_a_task_and_shows_the_block(tmp_path, monkeypatch):
     _task(tmp_path, monkeypatch)
     code, kind, page = ui.dispatch("GET", "/", {}, None)
     assert code == 200 and kind.startswith("text/html") and b"Check and apply" in page
-    assert b"/brand/mosip-lockup.png" in page and b"Optional." in page
+    assert b"/brand/mosip-lockup.png" in page and b"Optional." in page and b"Follow-up" in page
     logo = ui.dispatch("GET", "/brand/mosip-lockup.png", {}, None)
     assert logo[0] == 200 and logo[1] == "image/png" and logo[2][:8] == b"\x89PNG\r\n\x1a\n"
     assert ui.dispatch("GET", "/brand/../ui.py", {}, None)[0] == 404
@@ -31,6 +31,9 @@ def test_the_page_lists_a_task_and_shows_the_block(tmp_path, monkeypatch):
     assert listed["tasks"][0]["id"] == "ui-1"
     view = json.loads(ui.dispatch("GET", "/api/task", {"id": ["ui-1"]}, None)[2])
     assert view["state"] == "IMPLEMENTATION"
+    assert "standing" not in view["actions"]
+    assert ui.dispatch("GET", "/api/task", {"id": ["."]}, None)[0] == 404
+    assert ui.dispatch("GET", "/api/task", {"id": [".."]}, None)[0] == 404
     assert view["check"]["status"] == "FAIL"
     assert "HND-001" in [f["rule_id"] for f in view["check"]["findings"]]
     missing = ui.dispatch("GET", "/api/task", {"id": ["../ui-1"]}, None)

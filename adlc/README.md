@@ -385,8 +385,9 @@ adlc queue resume --id MOSIP-10
 |---|---|
 | `queue add` | Creates one `bug-fix` task per key or `/browse/` URL. `--fast` uses `bug-fix-fast` when the cause is already confirmed. The first bug is current. |
 | `queue status` | Prints current, open, parked, and done, plus the shared repo note (QUE-008). |
-| `queue pr --url` | Stores that pull request on the current task. The URL is `https://…/pull/<n>`. No approval is recorded. |
-| `queue next` | When the current bug has a pull request, marks it done in the queue and makes the next open bug current. Prints `adlc start --id <key>`. |
+| `queue pr --url` | Stores that pull request on the current task, then runs the same advance as `queue next`. The URL is `https://…/pull/<n>`. No approval is recorded. A blocked bug is parked instead of marked done. |
+| `queue next` | When the current bug has a pull request and is not blocked, marks it done in the queue and makes the next open bug current. Prints `adlc start --id <key>`. |
+| `queue note` | Records the current HEAD as the commit the shared note was refreshed at. |
 | `queue park` | Parks the current bug. The next bug stays open. |
 | `queue resume` | Makes a parked bug current again. |
 
@@ -398,7 +399,7 @@ Each bug still needs its own branch, after the person approves the base branch:
 adlc task worktree --id MOSIP-11 --base upstream/develop --branch bug/MOSIP-11
 ```
 
-Then open that worktree in Cursor or Claude and play the bug the same way as a single bug-fix. When `gh pr create` has printed a URL, record it with `queue pr` and the following bug becomes current.
+Then open that worktree in Cursor or Claude and play the bug the same way as a single bug-fix. When `gh pr create` has printed a URL, record it with `queue pr`. That stores the URL and then runs the same check as `queue next`: when this bug is not blocked, the following bug becomes current. A blocked bug is parked instead, and the next one stays open.
 
 ### The same repository is read once
 
@@ -407,8 +408,8 @@ Every queued bug gets `packets/REPO.md`. `adlc status` prints it in the facts bl
 | Situation | What the bug reads |
 |---|---|
 | `.adlc/development/local-context.md` already exists | Every bug in the list starts there and opens only the files that Jira names. None of them run `adlc discover` or walk the tree. |
-| That file is missing | The first bug may run `adlc discover` once. That writes the shared note. Later bugs reuse it. |
-| HEAD has moved since the note | The queue warns once (QUE-008). Refresh `local-context.md`, then the rest of the queue reuses the new note. |
+| That file is missing | The first bug may run `adlc discover` once. Discover writes `.adlc-work/onboarding/.adlc/development/local-context.md`. Review that draft and publish it to `.adlc/development/local-context.md`. Later bugs read the published file and do not discover again. |
+| HEAD has moved since the note | The queue warns (QUE-008). Refresh `local-context.md`, then run `adlc queue note`. That records the new commit. Status does not move it on its own. |
 
 Reproduction, tests, and gates for that bug still run. The shared note replaces a second reading of the same build, layout, and test setup.
 

@@ -54,7 +54,7 @@ def run(manifest_path: str) -> Result:
         res.add("TRC-010", INFO, f"{ac.get('id', '?')}: test results also read from task {dep['task']}")
     from .manifest import foreign
     deferred_ok = any(e.get("gate") == "system_tests" and all(e.get(k) for k in ("approver", "reason", "scope", "timestamp"))
-                      and not e.get("removed_at") and not foreign(e) and exception_live(e)
+                      and not e.get("removed_at") and not foreign(e) and exception_live(e, doc)
                       for e in doc.get("exceptions", []))
     system_na = deferred_ok or any(g.get("gate") == "system_tests" and g.get("status") == "NOT_APPLICABLE"
                                    for g in doc.get("gates", []))

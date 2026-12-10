@@ -135,6 +135,9 @@
         <label>Scope
           <input id="scope" name="scope" required autocomplete="off">
         </label>
+        <label>Follow-up, for an exception
+          <input id="follow" name="follow" autocomplete="off">
+        </label>
         <label>Reason
           <textarea id="reason" name="reason" required></textarea>
         </label>
@@ -151,6 +154,7 @@
 <script>
 const $ = (id) => document.getElementById(id);
 let current = "";
+let loadSeq = 0;
 
 function showMsg(el, res) {
   el.className = "msg " + (res.status || "");
@@ -158,12 +162,18 @@ function showMsg(el, res) {
   el.textContent = lines.length ? lines.join("\n") : (res.summary || res.status || "");
 }
 
-function blocks(findings) {
+function blocks(findings, next) {
   const box = $("blocks");
   const rows = (findings || []).filter(f => f.severity === "BLOCK" && !f.approved_by);
+  const label = next || "the next move";
   box.innerHTML = "";
+  const note = document.createElement("p");
+  note.textContent = "Blocking " + label + ". Check and apply still uses the move you select.";
+  box.appendChild(note);
   if (!rows.length) {
-    box.innerHTML = "<article>Nothing is blocking the next move.</article>";
+    const empty = document.createElement("article");
+    empty.textContent = "Nothing is blocking " + label + ".";
+    box.appendChild(empty);
     return;
   }
   for (const f of rows) {
@@ -198,8 +208,10 @@ async function loadTasks() {
 }
 
 async function openTask(id) {
-  current = id;
+  const seq = ++loadSeq;
   const data = await (await fetch("/api/task?id=" + encodeURIComponent(id))).json();
+  if (seq !== loadSeq) return;
+  current = id;
   $("empty").hidden = true;
   $("detail").hidden = false;
   $("title").textContent = data.task_id + " · " + data.task_type;
@@ -226,7 +238,7 @@ async function openTask(id) {
   const findings = []
     .concat((data.check && data.check.findings) || [])
     .concat((data.status && data.status.findings) || []);
-  blocks(findings);
+  blocks(findings, data.next);
   $("facts").textContent = data.facts || "";
   $("handoff").textContent = data.handoff || "No handoff yet.";
   document.querySelectorAll("button.task").forEach(btn => {
@@ -250,7 +262,8 @@ $("approve").onsubmit = async (ev) => {
     method: "POST", headers: {"Content-Type": "application/json"},
     body: JSON.stringify({
       id: current, approver: $("approver").value, action: $("action").value,
-      gate: $("gate").value, scope: $("scope").value, reason: $("reason").value
+      gate: $("gate").value, scope: $("scope").value, reason: $("reason").value,
+      follow_up: $("follow").value
     })
   })).json();
   showMsg($("approve-msg"), res);

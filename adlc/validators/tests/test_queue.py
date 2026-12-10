@@ -103,3 +103,55 @@ def test_a_later_bug_reuses_the_repo_note(tmp_path, monkeypatch):
     assert "QUE-008" in _rules(listed)
     shown = records.status(str(tasks / "MOSIP-42" / "task-manifest.json"))
     assert any("repo note:" in f.message and "Do not run `adlc discover`" in f.message for f in shown.findings)
+
+
+def test_a_query_string_does_not_become_the_tracker_key(tmp_path, monkeypatch):
+    _env(tmp_path, monkeypatch)
+    added = queue.add(["https://mosip.atlassian.net/browse/MOSIP-10?foo=bar"])
+    assert added.status == "PASS"
+    tracker = _doc(tmp_path, "MOSIP-10")["tracker"]
+    assert tracker["key"] == "MOSIP-10"
+    assert tracker["url"].endswith("MOSIP-10?foo=bar")
+
+
+def test_a_new_bug_stays_open_while_one_is_parked(tmp_path, monkeypatch):
+    _env(tmp_path, monkeypatch)
+    queue.add(["MOSIP-50"])
+    queue.park()
+    added = queue.add(["MOSIP-51"])
+    assert added.status == "PASS"
+    items = json.loads(queue.queue_path().read_text(encoding="utf-8"))["items"]
+    assert items[0]["status"] == "parked"
+    assert items[1]["status"] == "open"
+
+
+def test_a_blocked_bug_with_a_pull_request_does_not_advance(tmp_path, monkeypatch):
+    _env(tmp_path, monkeypatch)
+    queue.add(["MOSIP-60", "MOSIP-61"])
+    doc = _doc(tmp_path, "MOSIP-60")
+    doc["current_state"] = "WAITING_FOR_USER"
+    doc["github"] = {"pull_request": "https://github.com/mosip/example/pull/4"}
+    (tmp_path / "MOSIP-60" / "task-manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+    parked = queue.advance()
+    assert parked.status == "FAIL"
+    items = json.loads(queue.queue_path().read_text(encoding="utf-8"))["items"]
+    assert items[0]["status"] == "parked" and items[1]["status"] == "open"
+
+
+def test_queue_note_records_the_commit_the_person_acknowledged(tmp_path, monkeypatch):
+    _env(tmp_path, monkeypatch)
+    repo = tmp_path / "module"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@example.org",
+                    "commit", "-q", "--allow-empty", "-m", "one"], check=True)
+    added = queue.add(["MOSIP-70"], repos=[str(repo)])
+    assert added.status == "PASS"
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@example.org",
+                    "commit", "-q", "--allow-empty", "-m", "two"], check=True)
+    warned = queue.status()
+    assert any(f.severity == "WARN" and f.rule_id == "QUE-008" for f in warned.findings)
+    noted = queue.acknowledge()
+    assert noted.status == "PASS"
+    quiet = queue.status()
+    assert all(f.severity != "WARN" for f in quiet.findings)

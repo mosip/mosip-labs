@@ -26,7 +26,7 @@ _BRAND_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"
 
 
 def _manifest(task_id: str) -> Path | None:
-    if not task.ID_RX.match(task_id or ""):
+    if task_id in {".", ".."} or not task.ID_RX.fullmatch(task_id or ""):
         return None
     path = task.tasks_root() / task_id / "task-manifest.json"
     return path if path.is_file() else None
@@ -88,7 +88,7 @@ def task_view(task_id: str) -> dict | None:
         "move_error": move_error,
         "facts": brief.facts(doc),
         "handoff": brief.handoff_text(str(path)),
-        "actions": sorted(records.APPROVAL_ACTIONS),
+        "actions": sorted(a for a in records.APPROVAL_ACTIONS if a != "standing"),
         "status": _result(records.status(str(path))),
         "check": check,
     }
@@ -181,12 +181,39 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         return data if isinstance(data, dict) else {}
 
+    def _refuse(self, code: int, text: str) -> bool:
+        self._send(code, "text/plain; charset=utf-8", text.encode())
+        return False
+
+    def _local(self, post: bool) -> bool:
+        host = (self.headers.get("Host") or "").strip()
+        name = host.split(":")[0].strip("[]")
+        if name not in HOSTS:
+            return self._refuse(403, "forbidden")
+        expected = getattr(self.server, "ui_origin", "")
+        if expected and host != urlparse(expected).netloc:
+            return self._refuse(403, "forbidden")
+        if not post:
+            return True
+        origin = (self.headers.get("Origin") or "").rstrip("/")
+        want = (expected or f"http://{host}").rstrip("/")
+        if origin != want:
+            return self._refuse(403, "forbidden")
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            return self._refuse(415, "unsupported media type")
+        return True
+
     def do_GET(self) -> None:  # noqa: N802
+        if not self._local(False):
+            return
         parsed = urlparse(self.path)
         code, kind, payload = dispatch("GET", parsed.path, parse_qs(parsed.query), None)
         self._send(code, kind, payload)
 
     def do_POST(self) -> None:  # noqa: N802
+        if not self._local(True):
+            return
         parsed = urlparse(self.path)
         code, kind, payload = dispatch("POST", parsed.path, parse_qs(parsed.query), self._body())
         self._send(code, kind, payload)
@@ -201,6 +228,7 @@ def serve(port: int = 8765, host: str = "127.0.0.1", open_browser: bool = True) 
         return 2
     server = ThreadingHTTPServer((host, port), Handler)
     url = f"http://{host}:{server.server_address[1]}/"
+    server.ui_origin = url
     print(f"ADLC UI {url}  (Ctrl+C to stop)", flush=True)
     if open_browser:
         import webbrowser

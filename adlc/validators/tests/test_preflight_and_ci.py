@@ -30,6 +30,13 @@ def task(tmp_path, **over):
                                  for i, k in enumerate(("testcase", "automation", "implementation", "testing", "review", "pr"), 2)]}
     d["requirements"] = {"source_refs": ["MOSIP-1"], "acceptance_criteria": [{"id": "AC-1", "text": AC}], "open_ambiguities": 0}
     d.update(over)
+    state = str(d.get("current_state") or "INTAKE")
+    packets = tmp_path / "packets"
+    packets.mkdir(exist_ok=True)
+    sections = "\n\n".join(
+        f"## {name}\n\n{state} is the current state.\n"
+        for name in ("Objective", "Done", "Decisions", "Files", "Checks", "Open", "Next"))
+    (packets / "HANDOFF.md").write_text(sections, encoding="utf-8")
     p = tmp_path / "task-manifest.json"
     p.write_text(json.dumps(d), encoding="utf-8")
     return p
@@ -204,7 +211,7 @@ def test_threat_review_comes_before_test_design(tmp_path):
     gates = [{"gate": g, "status": "PASS"} for g in ("requirement_clarity", "acceptance_readiness", "design_readiness", "testcase_readiness")]
     req = {"source_refs": ["K"], "open_ambiguities": 0, "untrusted_input": True, "acceptance_criteria": []}
     m = task(tmp_path, current_state="DESIGN", requirements=req, gates=gates)
-    (tmp_path / "packets").mkdir()
+    (tmp_path / "packets").mkdir(exist_ok=True)
     (tmp_path / "packets" / "DESIGN.md").write_text("options and recommendation\n", encoding="utf-8")
     res = manifest.transition(str(m), "TESTCASE_DESIGN")
     assert "PKT-005" in ids(res)
@@ -282,17 +289,22 @@ def final_task(tmp_path, repo=None, **over):
 
 
 def test_waived_findings_need_a_follow_up_before_final_report(tmp_path):
+    from adlc.exceptions import bind
+    diff = {"action": "gate_exception", "gate": "diff_coverage", **HUMAN}
+    budget = {"action": "gate_exception", "gate": "token_budget", **HUMAN}
+    secrets = {"action": "gate_exception", "gate": "secrets", **HUMAN, "follow_up": "MOSIP-6"}
+    for rec in (diff, budget, secrets):
+        bind(rec)
     m = final_task(tmp_path, known_limitations=[{"id": "KL-1", "text": "t"}, {"id": "KL-2", "text": "t", "follow_up": "MOSIP-5"},
                                                 {"id": "KL-3", "text": "t", "no_follow_up": "accepted: tool is internal"}],
-                   exceptions=[{"action": "gate_exception", "gate": "diff_coverage", **HUMAN}],
-                   approvals=[{"action": "gate_exception", "gate": "token_budget", **HUMAN},
-                              {"action": "gate_exception", "gate": "secrets", **HUMAN, "follow_up": "MOSIP-6"}])
+                   exceptions=[diff], approvals=[budget, secrets])
     res = manifest.transition(str(m), "FINAL_REPORT")
     msgs = [f.message for f in res.findings if f.rule_id == "MAN-019"]
     assert len(msgs) == 2 and "KL-1" in msgs[0] and "diff_coverage" in msgs[1]   # token budget is not a finding that ships
     d = json.loads(m.read_text(encoding="utf-8"))
     d["known_limitations"][0]["follow_up"] = "MOSIP-7"
     d["exceptions"][0]["no_follow_up"] = "accepted"
+    bind(d["exceptions"][0])
     m.write_text(json.dumps(d), encoding="utf-8")
     assert "MAN-019" not in ids(manifest.transition(str(m), "FINAL_REPORT"))
     assert "MAN-019" not in ids(manifest.transition(str(task(tmp_path, current_state="IMPACT_ANALYSIS",

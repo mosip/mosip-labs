@@ -17,6 +17,8 @@ import hashlib
 import json
 import os
 import re
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -30,11 +32,87 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_thread_locks: dict[str, threading.RLock] = {}
+_thread_locks_guard = threading.Lock()
+_lock_depth = threading.local()
+
+
+def _file_lock(fh) -> None:
+    if fh.seek(0, 2) == 0:
+        fh.write(b"\0")
+        fh.flush()
+    fh.seek(0)
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        return
+    import fcntl
+    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+
+
+def _file_unlock(fh) -> None:
+    if os.name == "nt":
+        import msvcrt
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        return
+    import fcntl
+    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def manifest_lock(path: str):
+    """One task record at a time, across threads and processes, for the whole read and write."""
+    key = str(Path(path).resolve())
+    with _thread_locks_guard:
+        thread_lock = _thread_locks.setdefault(key, threading.RLock())
+    with thread_lock:
+        depth = getattr(_lock_depth, "n", {})
+        n = depth.get(key, 0)
+        fh = None
+        if n == 0:
+            fh = open(key + ".adlc.lock", "a+b")
+            _file_lock(fh)
+        depth[key] = n + 1
+        _lock_depth.n = depth
+        try:
+            yield
+        finally:
+            depth[key] = n
+            if n == 0 and fh is not None:
+                try:
+                    _file_unlock(fh)
+                finally:
+                    fh.close()
+
+
+def _unbound_exception(doc: dict) -> str:
+    from .exceptions import strict_task
+    if not strict_task(doc):
+        return ""
+    rows = [rec for rec in (doc.get("exceptions") or []) if isinstance(rec, dict)]
+    rows += [rec for rec in (doc.get("approvals") or [])
+             if isinstance(rec, dict) and (rec.get("exception") or rec.get("action") == "gate_exception")]
+    for rec in rows:
+        if rec.get("removed_at") or rec.get("bound_sha256"):
+            continue
+        return str(rec.get("gate") or rec.get("action") or "exception")
+    return ""
+
+
 def _save(path: str, doc: dict, res: Result, done: str) -> Result:
+    with manifest_lock(path):
+        return _save_locked(path, doc, res, done)
+
+
+def _save_locked(path: str, doc: dict, res: Result, done: str) -> Result:
     import jsonschema
     schema = json.loads(manifest.SCHEMA.read_text(encoding="utf-8"))
     for err in jsonschema.Draft202012Validator(schema).iter_errors(doc):
         res.add("REC-001", BLOCK, f"{'/'.join(map(str, err.path)) or '<root>'}: {err.message}")
+    missing = _unbound_exception(doc)
+    if missing:
+        res.add("REC-001", BLOCK, f"a 1.3.0 exception on {missing} has no bound_sha256")
     if any(f.severity == BLOCK and not f.approved_by for f in res.findings):
         return res.finish()
     target = Path(path)
@@ -436,6 +514,13 @@ def approval_add(path: str, action: str, approver: str, reason: str, scope: str,
             gate, "clarify the requirement with the user and re-run the gate")
         res.add("REC-006", BLOCK, f"{gate} can never be waived, so an exception would be recorded and never honoured: {hint}")
         return res.finish()
+    with manifest_lock(path):
+        return _approval_add_locked(path, action, approver, reason, scope, gate, exception, follow_up,
+                                    no_follow_up, evidence, targets, gates, expires, for_later, budget_limit, res)
+
+
+def _approval_add_locked(path, action, approver, reason, scope, gate, exception, follow_up,
+                         no_follow_up, evidence, targets, gates, expires, for_later, budget_limit, res) -> Result:
     doc = _load(path)
     named = [t for t in (targets or []) if t]
     if named:

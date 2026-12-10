@@ -11,6 +11,7 @@ A task with no adlc_version, or a version before 1.3.0, is not held to the hando
 """
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 
@@ -50,7 +51,7 @@ def handoff_problems(manifest_path: str, doc: dict) -> list[str]:
     problems = []
     if missing:
         problems.append("packets/HANDOFF.md needs " + ", ".join(f"## {name}" for name in missing))
-    if state and state not in text:
+    if state and not re.search(rf"(?<![A-Za-z0-9_]){re.escape(state)}(?![A-Za-z0-9_])", text):
         problems.append(f"packets/HANDOFF.md does not name {state}")
     return problems
 
@@ -212,7 +213,7 @@ def frozen_reason(doc: dict, repo: str, rel: str) -> str:
     if not on_base(repo, rel, base):
         return ""
     for exc in doc.get("exceptions") or []:
-        if not isinstance(exc, dict) or exc.get("gate") != "frozen_file" or not live(exc):
+        if not isinstance(exc, dict) or exc.get("gate") != "frozen_file" or not live(exc, doc):
             continue
         if _match(rel, str(exc.get("scope") or "")):
             return ""

@@ -91,13 +91,43 @@ def test_frozen_base_file_is_refused_and_a_new_file_is_not(tmp_path):
     manifest_path.write_text(json.dumps(doc), encoding="utf-8")
     allowed = guard.check_write("src/Old.java", str(manifest_path), cwd=str(repo))
     assert "GRD-022" not in _rules(allowed)
+    doc["exceptions"][0].pop("bound_sha256")
+    manifest_path.write_text(json.dumps(doc), encoding="utf-8")
+    stripped = guard.check_write("src/Old.java", str(manifest_path), cwd=str(repo))
+    assert "GRD-022" in _rules(stripped)
+
+
+def test_a_longer_state_name_does_not_satisfy_the_handoff(tmp_path):
+    doc = {"task_id": "t", "adlc_version": "1.3.0", "current_state": "IMPLEMENTATION"}
+    path = tmp_path / "task-manifest.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    _handoff(tmp_path, "IMPLEMENTATION_REVIEW")
+    problems = brief.handoff_problems(str(path), doc)
+    assert any("does not name IMPLEMENTATION" in item for item in problems)
 
 
 def test_habit_counts_and_the_ledger(tmp_path):
     transcript = tmp_path / "session.jsonl"
-    transcript.write_text('{"name": "Read"}\nsed -i s/a/b/ src/A.java\n', encoding="utf-8")
+    transcript.write_text("\n".join([
+        json.dumps({"timestamp": "2026-12-09T00:00:00Z", "message": {"content": [
+            {"type": "tool_use", "name": "Read", "input": {"file_path": "src/A.java"}},
+            {"type": "tool_use", "name": "Read", "input": {"file_path": "src/A.java", "offset": 1}},
+            {"type": "tool_use", "name": "Bash", "input": {"command": "sed -i s/a/b/ src/A.java"}},
+            {"type": "tool_use", "name": "Bash", "input": {"command": "cat <<EOF\ntee\nEOF"}},
+        ]}}),
+        json.dumps({"timestamp": "2026-12-09T00:00:00Z", "message": {"content": "please tee this"}}),
+    ]) + "\n", encoding="utf-8")
+    sub = tmp_path / "session" / "subagents"
+    sub.mkdir(parents=True)
+    (sub / "one.jsonl").write_text(json.dumps({
+        "timestamp": "2026-12-09T00:00:00Z",
+        "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "src/B.java"}}]},
+    }) + "\n", encoding="utf-8")
     counts = usage.habit_counts([str(transcript)])
-    assert counts["whole_reads"] == 1 and counts["shell_writes"] == 1
+    assert counts["whole_reads"] == 2 and counts["shell_writes"] == 1
+    window = usage.habit_counts([str(transcript)], start=usage._ts("2026-12-10T00:00:00Z"),
+                                end=usage._ts("2026-12-11T00:00:00Z"))
+    assert window == {"whole_reads": 0, "shell_writes": 0}
     root = tmp_path / "tasks"
     for name, spent in (("a", 10), ("b", 15)):
         folder = root / name
