@@ -598,13 +598,23 @@ def defer_gates(path: str, gates: list[str], to_task: str, by: str, reason: str)
         return res.finish()
     now = _now()
     exc = doc.setdefault("exceptions", [])
+    from .exceptions import bind, live
     for g in gates:
-        if any(e.get("gate") == g and e.get("deferred_to") == to_task and not e.get("removed_at") for e in exc):
+        held = False
+        for e in exc:
+            if e.get("gate") != g or e.get("deferred_to") != to_task or e.get("removed_at"):
+                continue
+            if live(e, doc):
+                held = True
+                continue
+            e["removed_at"] = now
+            e["removed_by"] = by
+            e["removed_reason"] = "the grant no longer matches; a new deferral replaces it"
+        if held:
             continue
         exc.append({"action": "gate_exception", "approver": by, "approver_type": "human", "reason": reason,
                     "scope": f"{g} of {doc.get('task_id')}, verified by {to_task}", "timestamp": now, "gate": g,
                     "follow_up": to_task, "deferred_to": to_task})
-        from .exceptions import bind
         bind(exc[-1])
     return _save(path, doc, res, f"deferred {', '.join(gates)} to {to_task} by {by}")
 
@@ -1040,15 +1050,16 @@ def status(path: str, closed: bool = False) -> Result:
     """What the orchestrator reads before offering options, so it never offers a choice the workflow forbids.
     `closed`: no task is active and this is the most recent one (a just-finished task still answers `status`)."""
     res = Result("status", inputs={"manifest": path})
-    doc = _load(path)
-    tampered = manifest.manifest_tampered(path)
-    if tampered:
-        res.add("MAN-023", BLOCK, tampered, remediation="edit the task through adlc commands so the checksum is rewritten")
-    elif not closed and doc.get("current_state") != "DONE" and settle_requests(doc):
-        saved = _save(path, doc, Result("approval-expire", inputs={"manifest": path}), "approval request refused")
-        if saved.status != "PASS":
-            return saved
+    with manifest_lock(path):
         doc = _load(path)
+        tampered = manifest.manifest_tampered(path)
+        if tampered:
+            res.add("MAN-023", BLOCK, tampered, remediation="edit the task through adlc commands so the checksum is rewritten")
+        elif not closed and doc.get("current_state") != "DONE" and settle_requests(doc):
+            saved = _save(path, doc, Result("approval-expire", inputs={"manifest": path}), "approval request refused")
+            if saved.status != "PASS":
+                return saved
+            doc = _load(path)
     if closed and doc.get("current_state") != "DONE":
         closed = False                    # B161: the newest task is still open; report it in full, not as "closed"
         res.add("STS-003", INFO, f"no active task; showing the most recent, {doc.get('task_id')} "
@@ -1085,8 +1096,9 @@ def status(path: str, closed: bool = False) -> Result:
     if standing:
         lines.append("standing approvals: " + "; ".join(standing))
     out_to = {}
+    from .exceptions import live
     for e in doc.get("exceptions") or []:
-        if e.get("deferred_to") and not e.get("removed_at"):
+        if e.get("deferred_to") and not e.get("removed_at") and live(e, doc):
             out_to.setdefault(e["deferred_to"], []).append(e.get("gate"))
     for other, gs in out_to.items():
         lines.append(f"deferred to {other}: {', '.join(gs)} (it must pass them there)")

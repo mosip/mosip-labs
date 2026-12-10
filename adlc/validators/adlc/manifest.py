@@ -893,16 +893,17 @@ def transition(manifest_path: str, to_state: str) -> Result:
         res.add("MAN-023", BLOCK, tampered, remediation="edit the task through adlc commands so the checksum is rewritten")
     if res.status == "NOT_RUN" or res.inputs.get("schema_invalid"):
         return res                       # the guards below assume the schema's types
-    doc = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
-    from .records import persist_requests, settle_requests
-    if settle_requests(doc):
-        if tampered:
-            return res.finish()
-        saved = persist_requests(manifest_path, doc, "approval request refused")
-        if saved.status != "PASS":
-            res.findings.extend(saved.findings)
-            return res.finish()
+    from .records import manifest_lock, persist_requests, settle_requests
+    with manifest_lock(manifest_path):
         doc = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+        if settle_requests(doc):
+            if tampered:
+                return res.finish()
+            saved = persist_requests(manifest_path, doc, "approval request refused")
+            if saved.status != "PASS":
+                res.findings.extend(saved.findings)
+                return res.finish()
+            doc = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     ctx = Ctx(doc)
     src = doc.get("current_state")
     res.inputs.update({"from": src, "to": to_state})
@@ -1187,7 +1188,7 @@ def deferred_to(manifest_path: str, task_id: str) -> list[tuple[str, str]]:
         except (OSError, ValueError):
             continue
         for e in odoc.get("exceptions") or []:
-            if e.get("deferred_to") == task_id and not e.get("removed_at") and e.get("gate"):
+            if e.get("deferred_to") == task_id and not e.get("removed_at") and e.get("gate") and exception_live(e, odoc):
                 out.append((str(odoc.get("task_id") or other.parent.name), e["gate"]))
     return out
 
@@ -1196,7 +1197,7 @@ def _deferred_here(manifest_path: str, doc: dict, res: Result) -> None:
     """DEF-001: a gate another task deferred to this one must PASS here. Excepting it again would drop the check."""
     for owner, gate in deferred_to(manifest_path, str(doc.get("task_id") or "")):
         status = _gate(doc, gate)
-        again = any(e.get("gate") == gate and not e.get("removed_at") and not foreign(e)
+        again = any(e.get("gate") == gate and not e.get("removed_at") and not foreign(e) and exception_live(e, doc)
                     for e in doc.get("exceptions") or [])
         if status != "PASS" or again:
             res.add("DEF-001", BLOCK, f"{owner} deferred {gate} to this task: it must PASS here"
