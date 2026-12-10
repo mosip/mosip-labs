@@ -25,6 +25,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .exceptions import bind, live as exception_live
 from .manifest import TRACKER_KEY
 from .result import BLOCK, INFO, Result
 
@@ -49,7 +50,7 @@ def deferred_tests(doc: dict) -> dict[str, str]:
     """test id (lower case) -> 'approver (bug)' for every attributed regression deferral in the manifest."""
     out = {}
     for e in doc.get("exceptions") or []:
-        if e.get("inherited_from") or e.get("removed_at"):
+        if e.get("inherited_from") or e.get("removed_at") or not exception_live(e, doc):
             continue                                   # B105: another task's deferral is not this task's
         if e.get("action") == DEFERRED_ACTION and all(e.get(k) for k in ("approver", "reason", "scope", "timestamp")):
             for t in e.get("test_ids") or []:
@@ -92,6 +93,7 @@ def run(manifest_path: str, mode: str, approver: str | None, reason: str | None,
         rec = {"action": "full_regression_waiver", "gate": "full_regression", "kind": kind, "approver": approver,
                "approver_type": "human", "reason": reason, "scope": scope, "timestamp": _now()}
         rec["follow_up" if follow_up else "no_follow_up"] = follow_up or reason
+        bind(rec)
         doc.setdefault("exceptions", []).append(rec)
         records._stamp(doc, "full_regression", "WAIVED", f"WAIVED ({kind}) by {approver}")
         Path(manifest_path).write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -123,10 +125,12 @@ def run(manifest_path: str, mode: str, approver: str | None, reason: str | None,
             res.add("RGD-002", BLOCK, "the record has no unapproved new break to defer")
             return res.finish()
         doc = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
-        doc.setdefault("exceptions", []).append({
+        rec = {
             "action": DEFERRED_ACTION, "gate": "full_regression", "approver": approver, "approver_type": "human",
             "reason": reason, "scope": f"{len(breaks)} new regression break(s) deferred to {bug}", "timestamp": _now(),
-            "bug": bug, "test_ids": breaks, "follow_up": bug})
+            "bug": bug, "test_ids": breaks, "follow_up": bug}
+        bind(rec)
+        doc.setdefault("exceptions", []).append(rec)
         doc.setdefault("defects", []).append({
             "id": f"REGRESSION-{bug}", "title": f"{len(breaks)} full-regression break(s): {', '.join(breaks[:3])}"
             + (" ..." if len(breaks) > 3 else ""), "class": cls, "status": "raised", "bug": bug, "reason": reason,

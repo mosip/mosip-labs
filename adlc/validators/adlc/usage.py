@@ -62,6 +62,7 @@ from pathlib import Path
 
 import yaml
 
+from .exceptions import live as exception_live
 from .result import BLOCK, INFO, WARN, Result
 
 CORE = Path(__file__).resolve().parents[2]
@@ -279,6 +280,99 @@ def _finished(src: str, last_at: dict[str, float], last_session: dict[str, str],
     return latest - last_at[src] > FINISHED_GAP_S
 
 
+def _transcript_files(transcripts: list[str]) -> list[Path]:
+    """Session files plus their subagent transcripts, each path once."""
+    files: list[Path] = []
+    seen: set[str] = set()
+    for item in transcripts:
+        p = Path(item)
+        candidates = [p]
+        sub = p.with_suffix("") / "subagents"
+        if sub.is_dir():
+            candidates += sorted(sub.glob("*.jsonl"))
+        for candidate in candidates:
+            try:
+                key = str(candidate.resolve())
+            except OSError:
+                key = str(candidate)
+            if key in seen:
+                continue
+            seen.add(key)
+            files.append(candidate)
+    return files
+
+
+def habit_counts(transcripts: list[str], start: float | None = None, end: float | None = None) -> dict[str, int]:
+    """Whole-file reads and shell writes in the same window as the token totals. A warning, not a gate.
+
+    A Read with offset or limit is a slice. A heredoc is not a write. Conversation text is not a command.
+    """
+    reads = writes = 0
+    write_rx = re.compile(r"(?i)(\bsed\s+-i\b|\bcat\s*>|\btee\b)")
+    lo = 0.0 if start is None else start
+    hi = float("inf") if end is None else end
+    for item in _transcript_files(transcripts):
+        try:
+            lines = item.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if start is not None or end is not None:
+                try:
+                    at = _ts(str(event.get("timestamp") or ""))
+                except (ValueError, TypeError):
+                    continue
+                if not lo <= at <= hi:
+                    continue
+            msg = event.get("message") if isinstance(event.get("message"), dict) else {}
+            content = msg.get("content")
+            blocks = content if isinstance(content, list) else []
+            for block in blocks:
+                if not isinstance(block, dict) or block.get("type") != "tool_use":
+                    continue
+                data = block.get("input") if isinstance(block.get("input"), dict) else {}
+                if block.get("name") == "Read" and "offset" not in data and "limit" not in data:
+                    reads += 1
+                if block.get("name") == "Bash":
+                    command = re.sub(r"<<-?\s*['\"]?\w+['\"]?[\s\S]*", "", str(data.get("command") or ""))
+                    writes += len(write_rx.findall(command))
+    return {"whole_reads": reads, "shell_writes": writes}
+
+
+def ledger(tasks_root: str) -> Result:
+    """Sum usage.json across tasks. Counts and model names only."""
+    res = Result("usage-ledger", inputs={"root": tasks_root})
+    root = Path(tasks_root)
+    rows = []
+    weighted = 0
+    models: set[str] = set()
+    if root.is_dir():
+        for path in sorted(root.glob("*/usage.json")):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            spent = int((data.get("overall") or {}).get("weighted") or 0)
+            weighted += spent
+            models.update(str(m) for m in (data.get("models") or []))
+            rows.append({"task_id": data.get("task_id") or path.parent.name, "weighted": spent,
+                         "models": data.get("models") or []})
+    out = {"tasks": rows, "weighted": weighted, "models": sorted(models)}
+    dest = root / "usage-ledger.json"
+    try:
+        dest.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        return Result.not_run("usage-ledger", f"cannot write {dest}: {exc}")
+    res.add("USE-021", INFO, f"{len(rows)} task(s), weighted {weighted:,}; models {', '.join(out['models']) or 'none'}",
+            path=str(dest))
+    res.inputs["ledger"] = str(dest)
+    return res.finish()
+
+
 def report(manifest_path: str, transcripts: list[str], out: str | None = None) -> Result:
     res = Result("usage", inputs={"manifest": manifest_path, "transcripts": transcripts})
     doc = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
@@ -391,8 +485,14 @@ def report(manifest_path: str, transcripts: list[str], out: str | None = None) -
         if not any(m.get("label") == label or _ts(m.get("at") or h.get("at") or "") >= hat for m in marks):
             res.add("USE-009", BLOCK, f"no usage_mark for {label}: `manifest --apply` stamps it")
     _check_packets(manifest_path, budget, res)
+    habits = habit_counts(transcripts, start, end) if transcripts else {"whole_reads": 0, "shell_writes": 0}
+    peak_n = max(peak.values()) if peak else 0
+    if transcripts:
+        level = WARN if habits["whole_reads"] or habits["shell_writes"] else INFO
+        res.add("USE-020", level, f"habit: {habits['whole_reads']} whole-file read(s), "
+                f"{habits['shell_writes']} shell write(s), peak context {peak_n:,}")
     data = {"task_id": doc.get("task_id"), "generated_at": now_iso(), "window": [doc["started_at"], doc.get("finished_at")],
-            "budget": budget,
+            "budget": budget, "models": sorted(seen_models), "habits": habits,
             "overall": overall, "by_stage": by_stage, "by_step": by_step, "by_agent": by_agent,
             "note": (f"fresh = input + cache_write + output; total adds cache_read (re-read context); weighted = fresh + "
                      f"cache_read x {weight:g}. Budgets use {metric}; budgeted leaves out waited (time waiting on a person).")}
@@ -526,7 +626,7 @@ def budget_exception(doc: dict) -> dict | None:
     """
     rows = [(i, e) for i, e in enumerate(doc.get("exceptions") or []) if isinstance(e, dict)
             and e.get("gate") == "token_budget" and not e.get("removed_at") and not e.get("test_ids")
-            and not e.get("inherited_from")
+            and not e.get("inherited_from") and exception_live(e, doc)
             and e.get("approver") and e.get("reason") and e.get("timestamp")]
     if rows:
         i, e = rows[-1]

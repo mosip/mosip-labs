@@ -218,8 +218,11 @@ def test_gates_refresh_shows_an_excepted_gate_as_excepted(tmp_path, repo):
     """B68: a gate a person excepted is still re-run and recorded, but no longer listed as blocking."""
     m = wired(tmp_path, repo)
     d = json.loads(m.read_text(encoding="utf-8"))
-    d["exceptions"] = [{"action": "gate_exception", "gate": "build", "approver": "mohan", "reason": "evidence later",
-                        "timestamp": "2026-12-03T08:44:39Z", "follow_up": "MOSIP-45835"}]
+    from adlc.exceptions import bind
+    exc = {"action": "gate_exception", "gate": "build", "approver": "mohan", "reason": "evidence later",
+           "timestamp": "2026-12-03T08:44:39Z", "follow_up": "MOSIP-45835"}
+    bind(exc)
+    d["exceptions"] = [exc]
     m.write_text(json.dumps(d), encoding="utf-8")
     res = gates.refresh(str(m))
     assert gate(m, "build")["status"] == "NOT_RUN"                          # still recorded as it ran
@@ -331,8 +334,11 @@ def test_gates_refresh_finds_coverage_regression_and_usage(tmp_path, repo):
     assert gate(m, "full_regression")["status"] == "PASS"
     assert gate(m, "token_budget")["status"] == "PASS"
     d = json.loads(m.read_text(encoding="utf-8"))
-    d["exceptions"] = [{"gate": "full_regression", "approver": "mohan", "reason": "docs only",
-                        "timestamp": "2026-11-12T00:00:00Z"}]
+    from adlc.exceptions import bind
+    exc = {"gate": "full_regression", "approver": "mohan", "reason": "docs only",
+           "timestamp": "2026-11-12T00:00:00Z"}
+    bind(exc)
+    d["exceptions"] = [exc]
     d["gates"] = [g for g in d["gates"] if g["gate"] != "full_regression"] + [
         {"gate": "full_regression", "status": "WAIVED", "rationale": "waived"}]
     m.write_text(json.dumps(d), encoding="utf-8")

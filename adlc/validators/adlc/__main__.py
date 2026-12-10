@@ -27,6 +27,7 @@ Development (any repository)
   python -m adlc skill-surface     # harness load, rule-id overlap, instruction scan, skill lift (lift does not gate)
   python -m adlc manifest      <m> --next                   # every legal move, each precondition with its state
   python -m adlc status        [<id>]                       # state, repair attempts left, legal moves, open approvals
+  python -m adlc ui            [--port 8765]                # optional screen; Cursor and Claude do not need it
   python -m adlc review record --review <name> --result <PASS|PASS_WITH_LIMITATIONS|FINDINGS|WAIVED> --reviewer <ctx> [--id <id>]
   python -m adlc approval add  --for <action> --approver <person> --reason <r> --scope <s> [--exception --gate <g>] [--follow-up <key>]
   python -m adlc decide --file <decision.yaml> [--apply] [--id <id>]   # one decision: preview, then all or nothing
@@ -34,6 +35,8 @@ Development (any repository)
   python -m adlc ci-coverage   --manifest <m>               # test suites this task ran that no CI workflow runs
   python -m adlc resume        [<id>]                       # generate HANDOVER.md from the manifest; make the task active
   python -m adlc gates refresh [--id <id>] [--state <S> | --all] [--rerun]   # re-run and re-record gates a command decides
+  python -m adlc queue            add --jira <url-or-key> [--jira ...] [--repo <clone>] [--base <ref>] [--fast]
+                                   | status | next | pr --url <pull-request-url> | note | park | resume
   python -m adlc task              list | status --id <id> | resume --id <id> | new --type <type> --id <id>
                                        | activate --id <id> | deactivate | worktree --id <id> [--base <ref> --branch <name>]
                                        | export --id <id> --out <dir-or-zip> | import --from <dir-or-zip> [--id <id>]
@@ -359,6 +362,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--from-jira", dest="from_jira", help="for new: Jira issue URL")
     p.add_argument("--no-ticket", dest="no_ticket", help="for new: reason there is no ticket")
     p.add_argument("--inherit", dest="inherit_from", help="for new: copy the base-branch and worktree approvals from this task id (nothing else)")
+    p = sub.add_parser("queue", help="one Jira bug after another; the next starts when this pull request is recorded")
+    p.add_argument("action", choices=["add", "status", "next", "pr", "note", "park", "resume"])
+    p.add_argument("--jira", action="append", default=[], help="Jira key or /browse/ URL; repeat for the list")
+    p.add_argument("--type", dest="queue_type", choices=["bug-fix", "bug-fix-fast"], default="bug-fix")
+    p.add_argument("--fast", action="store_true", help="bug-fix-fast: the cause is already confirmed")
+    p.add_argument("--repo", dest="task_repos", action="append", default=[])
+    p.add_argument("--base", dest="task_base", help="upstream ref remembered for each bug's worktree")
+    p.add_argument("--url", dest="pr_url", help="for pr: the pull request URL just opened")
+    p.add_argument("--id", dest="task_id")
+    p.add_argument("--reason", default="")
     p = sub.add_parser("slices", help="units, pace, workflow pin, rewind, and derived links")
     p.add_argument("action", choices=["plan", "reset", "next", "approve", "pace", "revise", "accept", "finding",
                                       "sensor", "links", "section", "rewind", "accept-workflow", "check"])
@@ -507,6 +520,13 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("usage")
     p.add_argument("--manifest", help="default: the active task"); p.add_argument("--mark", help="start a named step now")
     p.add_argument("--transcript", action="append", default=[]); p.add_argument("--out")
+    p.add_argument("--ledger", action="store_true", help="sum usage.json under the tasks directory; no message text")
+    p = sub.add_parser("housekeeping", help="handoff, findings with no later home, and usage.json")
+    p.add_argument("--manifest")
+    p.add_argument("--id", dest="task_id")
+    p = sub.add_parser("ui", help="optional local screen; Cursor and Claude keep working without it")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--no-open", action="store_true", help="print the address without opening a browser")
     p = sub.add_parser("version", help="print the ADLC Framework version; with --base, check that shipped changes raise it")
     p.add_argument("--repo", help="git checkout that contains adlc/ (default: this ADLC Framework)")
     p.add_argument("--base", help="base ref of the pull request, e.g. origin/develop")
@@ -538,6 +558,9 @@ def main(argv: list[str] | None = None) -> int:
         from . import hook
         return hook.main(raw[1:])
     a = ap.parse_args(argv)
+    if a.cmd == "ui":
+        from . import ui
+        return ui.serve(a.port, open_browser=not a.no_open)
     if a.cmd == "session-start":
         from . import session
         return session.run()
@@ -782,6 +805,10 @@ def main(argv: list[str] | None = None) -> int:
             res = task.run(a.action, a.task_id, a.task_type, getattr(a, "task_out", None), getattr(a, "task_from", None),
                            a.task_base, a.task_branch, a.task_repos, a.task_report, getattr(a, "tracker_url", None),
                            getattr(a, "inherit_from", None), getattr(a, "from_jira", None), getattr(a, "no_ticket", None))
+        elif a.cmd == "queue":
+            from . import queue
+            res = queue.run(a.action, a.jira, a.queue_type, a.fast, a.task_repos, a.task_base, a.pr_url,
+                            a.task_id, a.reason)
         elif a.cmd == "slices":
             from . import slices
             res = slices.run(a.action, a.manifest, units=a.units, unit_id=a.slice_id, mode=a.mode, text=a.text,
@@ -926,14 +953,25 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "diff-coverage":
             res = diff_coverage.run(a.repo, a.base, a.jacoco, a.threshold, a.include)
         elif a.cmd == "usage":
-            path = a.manifest
-            if not path:
-                found, _why = workspace.active_manifest()
-                path = str(found) if found else ""
-            if not path or not Path(path).is_file():
-                res = Result.not_run("usage", "no task manifest: pass --manifest or activate a task")
+            if a.ledger:
+                root = task.tasks_root()
+                res = usage.ledger(str(root))
             else:
-                res = usage.mark(path, a.mark) if a.mark else usage.report(path, a.transcript, a.out)
+                path = a.manifest
+                if not path:
+                    found, _why = workspace.active_manifest()
+                    path = str(found) if found else ""
+                if not path or not Path(path).is_file():
+                    res = Result.not_run("usage", "no task manifest: pass --manifest or activate a task")
+                else:
+                    res = usage.mark(path, a.mark) if a.mark else usage.report(path, a.transcript, a.out)
+        elif a.cmd == "housekeeping":
+            path = _task_manifest(getattr(a, "manifest", None), getattr(a, "task_id", None))
+            if not path:
+                res = Result.not_run("housekeeping", "no task manifest: pass --manifest or --id")
+            else:
+                from .brief import housekeeping
+                res = housekeeping(path)
         elif a.cmd == "cheatsheet":
             print(_cheatsheet(ap))
             return 0

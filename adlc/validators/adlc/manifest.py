@@ -50,6 +50,7 @@ from pathlib import Path
 
 import yaml
 
+from .exceptions import live as exception_live
 from .result import BLOCK, INFO, WARN, Finding, Result
 
 CORE = Path(__file__).resolve().parents[2]
@@ -216,7 +217,7 @@ class Ctx:
             return True, ""                  # the template states why this type has nothing for the gate to measure
         if "gate" in guard and gate in GUARD_WAIVABLE and any(
                 e.get("gate") == gate and not e.get("test_ids") and not e.get("removed_at") and not foreign(e)
-                and all(e.get(k) for k in APPROVAL_FIELDS)
+                and all(e.get(k) for k in APPROVAL_FIELDS) and exception_live(e, self.doc)
                 and (gate == "full_regression" or e.get("follow_up") or e.get("no_follow_up"))
                 for e in self.doc.get("exceptions") or []):
             need = WAIVER_NEEDS_PASS.get(gate)
@@ -457,7 +458,7 @@ def pr_body_problem(doc: dict, body: str | None) -> str:
 def _waived_suite_gates(doc: dict) -> list[str]:
     names = []
     for rec in (doc.get("exceptions") or []) + [a for a in doc.get("approvals") or [] if a.get("action") == "gate_exception"]:
-        if rec.get("removed_at") or foreign(rec):
+        if rec.get("removed_at") or foreign(rec) or not exception_live(rec, doc):
             continue
         gate = rec.get("gate")
         if gate in ("system_tests", "full_regression") and gate not in names:
@@ -472,7 +473,7 @@ def waivers_without_follow_up(doc: dict) -> list[str]:
     """token_budget is a decision to keep spending, not a finding that ships: nothing to follow up."""
     out = [k.get("id", "?") for k in doc.get("known_limitations") or [] if not (k.get("follow_up") or k.get("no_follow_up"))]
     for rec in (doc.get("exceptions") or []) + [a for a in doc.get("approvals", []) if a.get("action") == "gate_exception"]:
-        if rec.get("removed_at") or foreign(rec):
+        if rec.get("removed_at") or foreign(rec) or not exception_live(rec, doc):
             continue
         if rec.get("gate") != "token_budget" and not (rec.get("follow_up") or rec.get("no_follow_up")):
             out.append(f"exception on {rec.get('gate') or rec.get('action', '?')}")
@@ -701,7 +702,7 @@ def standing_gates(doc: dict) -> set[str]:
 def _required_gates(ctx: Ctx, res: Result, rule: str = "MAN-012") -> None:
     excepted = {e.get("gate") for e in ctx.doc.get("exceptions", [])
                 if all(e.get(k) for k in APPROVAL_FIELDS) and not e.get("test_ids") and not e.get("removed_at")
-                and not foreign(e)}
+                and not foreign(e) and exception_live(e, ctx.doc)}
     excepted |= standing_gates(ctx.doc)
     strict = set(ctx.tpl.get("no_silent_na", []))
     for name in ctx.tpl.get("required_gates", []):
@@ -892,19 +893,22 @@ def transition(manifest_path: str, to_state: str) -> Result:
         res.add("MAN-023", BLOCK, tampered, remediation="edit the task through adlc commands so the checksum is rewritten")
     if res.status == "NOT_RUN" or res.inputs.get("schema_invalid"):
         return res                       # the guards below assume the schema's types
-    doc = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
-    from .records import persist_requests, settle_requests
-    if settle_requests(doc):
-        if tampered:
-            return res.finish()
-        saved = persist_requests(manifest_path, doc, "approval request refused")
-        if saved.status != "PASS":
-            res.findings.extend(saved.findings)
-            return res.finish()
+    from .records import manifest_lock, persist_requests, settle_requests
+    with manifest_lock(manifest_path):
         doc = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+        if settle_requests(doc):
+            if tampered:
+                return res.finish()
+            saved = persist_requests(manifest_path, doc, "approval request refused")
+            if saved.status != "PASS":
+                res.findings.extend(saved.findings)
+                return res.finish()
+            doc = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     ctx = Ctx(doc)
     src = doc.get("current_state")
     res.inputs.update({"from": src, "to": to_state})
+    from . import brief
+    brief.on_transition(manifest_path, doc, to_state, res)
 
     if to_state in ctx.wf["special_states"]:
         if to_state == "WAITING_FOR_USER" and not doc.get("resume_state"):
@@ -1184,7 +1188,7 @@ def deferred_to(manifest_path: str, task_id: str) -> list[tuple[str, str]]:
         except (OSError, ValueError):
             continue
         for e in odoc.get("exceptions") or []:
-            if e.get("deferred_to") == task_id and not e.get("removed_at") and e.get("gate"):
+            if e.get("deferred_to") == task_id and not e.get("removed_at") and e.get("gate") and exception_live(e, odoc):
                 out.append((str(odoc.get("task_id") or other.parent.name), e["gate"]))
     return out
 
@@ -1193,7 +1197,7 @@ def _deferred_here(manifest_path: str, doc: dict, res: Result) -> None:
     """DEF-001: a gate another task deferred to this one must PASS here. Excepting it again would drop the check."""
     for owner, gate in deferred_to(manifest_path, str(doc.get("task_id") or "")):
         status = _gate(doc, gate)
-        again = any(e.get("gate") == gate and not e.get("removed_at") and not foreign(e)
+        again = any(e.get("gate") == gate and not e.get("removed_at") and not foreign(e) and exception_live(e, doc)
                     for e in doc.get("exceptions") or [])
         if status != "PASS" or again:
             res.add("DEF-001", BLOCK, f"{owner} deferred {gate} to this task: it must PASS here"
@@ -1514,6 +1518,12 @@ def _loop_check(doc: dict, src: str, to_state: str, res: Result) -> None:
 
 def apply(manifest_path: str, to_state: str, note: str = "") -> Result:
     """Check the transition and, only if it passes, record it. The single way state moves."""
+    from .records import manifest_lock
+    with manifest_lock(manifest_path):
+        return _apply_locked(manifest_path, to_state, note)
+
+
+def _apply_locked(manifest_path: str, to_state: str, note: str = "") -> Result:
     try:
         pre = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     except (OSError, ValueError):

@@ -9,6 +9,18 @@ because Claude Code updates an installed plugin only when that version changes. 
   changed for them.
 - **MAJOR**: a change that can break a task in progress (state machine, manifest schema). Finish or restart open tasks.
 
+## 1.3.0
+
+MINOR. A new task carries a handoff, and an exception stays as the person approved it. A task recorded before 1.3.0 is not held to the handoff.
+
+- Leaving a state on a 1.3.0 task needs `packets/HANDOFF.md` with seven sections, naming the current state (HND-001). The first leave from INTAKE does not. `adlc status` prints that handoff and a facts block: repo, branch, approved paths, and the approvals on record (STS-004).
+- An exception stores `bound_sha256`. A later edit of the fields that grant it does not apply until a person records it again. A record with no hash still applies.
+- `.adlc/module.yaml` `frozen` globs refuse a write to a file that exists on the task's base commit (GRD-022). A file this branch added stays editable. Gate `frozen_file`, with the path in `scope`, is the way through.
+- `adlc usage` counts whole-file reads and shell writes (USE-020, a warning). `adlc usage --ledger` sums `usage.json` across tasks: weighted tokens and model names, no message text (USE-021).
+- `adlc housekeeping` lists a missing handoff, a finding with no later home, and a missing `usage.json`. At PR closeout the handoff blocks; the other two warn (CLS-001).
+- `adlc ui` is optional. It opens a local screen on this machine and is not started by Cursor, Claude, hooks, or session start. It shows the task, what blocks the next move, and records an approval or a transition through the same commands. The screen uses the MOSIP mark, wave, and colors from the identity deck.
+- `adlc queue add --jira <key-or-url>` creates one `bug-fix` task per Jira (`--fast` is `bug-fix-fast` when the cause is already confirmed). `adlc queue pr --url <pull-request>` stores that URL and `adlc queue next` makes the next bug current. A blocked bug is parked and the next one does not start (QUE-004). The queue does not approve commit, push, or the pull request, and it does not move a workflow state. Each bug gets `packets/REPO.md`. The first bug may run `adlc discover` once when `.adlc/development/local-context.md` is missing. Later bugs reuse that file and do not walk the repository again (QUE-008). A moved HEAD warns once so the note can be refreshed.
+
 ## 1.2.0
 
 MINOR. A task can be split into units. A task that never plans units keeps the same path.

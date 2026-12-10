@@ -224,6 +224,31 @@ def test_a_deferred_gate_must_pass_in_the_task_it_was_deferred_to(tmp_path, monk
     assert "DEF-001" in ids(check(t2d))                                            # excepted again: refused
 
 
+def test_a_dead_deferral_does_not_block_a_pass_or_a_new_record(tmp_path, monkeypatch):
+    monkeypatch.delenv("ADLC_SUBAGENT", raising=False)
+    root = tmp_path / "tasks"
+    (root / "T3").mkdir(parents=True)
+    (root / "T2").mkdir()
+    t3 = write(root / "T3", doc(task_id="T3", adlc_version="1.3.0"))
+    t2d = doc(task_id="T2", adlc_version="1.3.0", gates=[{"gate": "build", "status": "PASS"}])
+    t2 = write(root / "T2", t2d)
+    assert records.defer_gates(t3, ["build"], "T2", "Mohan", "one run").status == "PASS"
+    assert manifest.deferred_to(t2, "T2") == [("T3", "build")]
+    saved = json.loads(Path(t3).read_text(encoding="utf-8"))
+    saved["exceptions"][0].pop("bound_sha256")
+    Path(t3).write_text(json.dumps(saved), encoding="utf-8")
+    assert manifest.deferred_to(t2, "T2") == []
+    t2d["exceptions"] = [{"gate": "build", "approver": "Mohan", "reason": "changed", "timestamp": "t",
+                          "action": "gate_exception", "bound_sha256": "stale"}]
+    res = Result("t")
+    manifest._deferred_here(t2, t2d, res)
+    assert "DEF-001" not in ids(res)
+    again = records.defer_gates(t3, ["build"], "T2", "Mohan", "recorded again")
+    assert again.status == "PASS", again.to_text()
+    rows = json.loads(Path(t3).read_text(encoding="utf-8"))["exceptions"]
+    assert rows[0].get("removed_at") and rows[1].get("bound_sha256")
+
+
 def test_never_waivable_gates_cannot_be_deferred(tmp_path, monkeypatch):
     monkeypatch.delenv("ADLC_SUBAGENT", raising=False)
     m = write(tmp_path, doc(task_id="T3"))

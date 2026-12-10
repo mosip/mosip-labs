@@ -17,6 +17,8 @@ import hashlib
 import json
 import os
 import re
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -30,11 +32,87 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_thread_locks: dict[str, threading.RLock] = {}
+_thread_locks_guard = threading.Lock()
+_lock_depth = threading.local()
+
+
+def _file_lock(fh) -> None:
+    if fh.seek(0, 2) == 0:
+        fh.write(b"\0")
+        fh.flush()
+    fh.seek(0)
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        return
+    import fcntl
+    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+
+
+def _file_unlock(fh) -> None:
+    if os.name == "nt":
+        import msvcrt
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        return
+    import fcntl
+    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def manifest_lock(path: str):
+    """One task record at a time, across threads and processes, for the whole read and write."""
+    key = str(Path(path).resolve())
+    with _thread_locks_guard:
+        thread_lock = _thread_locks.setdefault(key, threading.RLock())
+    with thread_lock:
+        depth = getattr(_lock_depth, "n", {})
+        n = depth.get(key, 0)
+        fh = None
+        if n == 0:
+            fh = open(key + ".adlc.lock", "a+b")
+            _file_lock(fh)
+        depth[key] = n + 1
+        _lock_depth.n = depth
+        try:
+            yield
+        finally:
+            depth[key] = n
+            if n == 0 and fh is not None:
+                try:
+                    _file_unlock(fh)
+                finally:
+                    fh.close()
+
+
+def _unbound_exception(doc: dict) -> str:
+    from .exceptions import strict_task
+    if not strict_task(doc):
+        return ""
+    rows = [rec for rec in (doc.get("exceptions") or []) if isinstance(rec, dict)]
+    rows += [rec for rec in (doc.get("approvals") or [])
+             if isinstance(rec, dict) and (rec.get("exception") or rec.get("action") == "gate_exception")]
+    for rec in rows:
+        if rec.get("removed_at") or rec.get("bound_sha256"):
+            continue
+        return str(rec.get("gate") or rec.get("action") or "exception")
+    return ""
+
+
 def _save(path: str, doc: dict, res: Result, done: str) -> Result:
+    with manifest_lock(path):
+        return _save_locked(path, doc, res, done)
+
+
+def _save_locked(path: str, doc: dict, res: Result, done: str) -> Result:
     import jsonschema
     schema = json.loads(manifest.SCHEMA.read_text(encoding="utf-8"))
     for err in jsonschema.Draft202012Validator(schema).iter_errors(doc):
         res.add("REC-001", BLOCK, f"{'/'.join(map(str, err.path)) or '<root>'}: {err.message}")
+    missing = _unbound_exception(doc)
+    if missing:
+        res.add("REC-001", BLOCK, f"a 1.3.0 exception on {missing} has no bound_sha256")
     if any(f.severity == BLOCK and not f.approved_by for f in res.findings):
         return res.finish()
     target = Path(path)
@@ -241,6 +319,14 @@ def packet_submit(path: str, state: str, agent: str, context_id: str) -> Result:
     if not agent or not context_id:
         res.add("REC-001", BLOCK, "pass --agent and --context-id")
         return res.finish()
+    if state == "HANDOFF":
+        from .brief import handoff_problems
+        problems = handoff_problems(path, _load(path))
+        if problems:
+            res.add("HND-002", BLOCK, "; ".join(problems),
+                    remediation="packets/HANDOFF.md needs ## Objective, ## Done, ## Decisions, ## Files, "
+                                "## Checks, ## Open, ## Next, and the current state name")
+            return res.finish()
     body = text.split("\n## Orchestrator notes", 1)[0]
     digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
     doc = _load(path)
@@ -428,6 +514,13 @@ def approval_add(path: str, action: str, approver: str, reason: str, scope: str,
             gate, "clarify the requirement with the user and re-run the gate")
         res.add("REC-006", BLOCK, f"{gate} can never be waived, so an exception would be recorded and never honoured: {hint}")
         return res.finish()
+    with manifest_lock(path):
+        return _approval_add_locked(path, action, approver, reason, scope, gate, exception, follow_up,
+                                    no_follow_up, evidence, targets, gates, expires, for_later, budget_limit, res)
+
+
+def _approval_add_locked(path, action, approver, reason, scope, gate, exception, follow_up,
+                         no_follow_up, evidence, targets, gates, expires, for_later, budget_limit, res) -> Result:
     doc = _load(path)
     named = [t for t in (targets or []) if t]
     if named:
@@ -473,6 +566,9 @@ def approval_add(path: str, action: str, approver: str, reason: str, scope: str,
     if gates:
         rec["gates"] = gates
         rec["task_id"] = doc.get("task_id")
+    if exception:
+        from .exceptions import bind
+        bind(rec)
     doc.setdefault("exceptions" if exception else "approvals", []).append(rec)
     return _save(path, doc, res,
                  f"{'exception' if exception else 'approval'} {gate if exception and gate else action} by {approver} "
@@ -502,12 +598,24 @@ def defer_gates(path: str, gates: list[str], to_task: str, by: str, reason: str)
         return res.finish()
     now = _now()
     exc = doc.setdefault("exceptions", [])
+    from .exceptions import bind, live
     for g in gates:
-        if any(e.get("gate") == g and e.get("deferred_to") == to_task and not e.get("removed_at") for e in exc):
+        held = False
+        for e in exc:
+            if e.get("gate") != g or e.get("deferred_to") != to_task or e.get("removed_at"):
+                continue
+            if live(e, doc):
+                held = True
+                continue
+            e["removed_at"] = now
+            e["removed_by"] = by
+            e["removed_reason"] = "the grant no longer matches; a new deferral replaces it"
+        if held:
             continue
         exc.append({"action": "gate_exception", "approver": by, "approver_type": "human", "reason": reason,
                     "scope": f"{g} of {doc.get('task_id')}, verified by {to_task}", "timestamp": now, "gate": g,
                     "follow_up": to_task, "deferred_to": to_task})
+        bind(exc[-1])
     return _save(path, doc, res, f"deferred {', '.join(gates)} to {to_task} by {by}")
 
 
@@ -942,15 +1050,16 @@ def status(path: str, closed: bool = False) -> Result:
     """What the orchestrator reads before offering options, so it never offers a choice the workflow forbids.
     `closed`: no task is active and this is the most recent one (a just-finished task still answers `status`)."""
     res = Result("status", inputs={"manifest": path})
-    doc = _load(path)
-    tampered = manifest.manifest_tampered(path)
-    if tampered:
-        res.add("MAN-023", BLOCK, tampered, remediation="edit the task through adlc commands so the checksum is rewritten")
-    elif not closed and doc.get("current_state") != "DONE" and settle_requests(doc):
-        saved = _save(path, doc, Result("approval-expire", inputs={"manifest": path}), "approval request refused")
-        if saved.status != "PASS":
-            return saved
+    with manifest_lock(path):
         doc = _load(path)
+        tampered = manifest.manifest_tampered(path)
+        if tampered:
+            res.add("MAN-023", BLOCK, tampered, remediation="edit the task through adlc commands so the checksum is rewritten")
+        elif not closed and doc.get("current_state") != "DONE" and settle_requests(doc):
+            saved = _save(path, doc, Result("approval-expire", inputs={"manifest": path}), "approval request refused")
+            if saved.status != "PASS":
+                return saved
+            doc = _load(path)
     if closed and doc.get("current_state") != "DONE":
         closed = False                    # B161: the newest task is still open; report it in full, not as "closed"
         res.add("STS-003", INFO, f"no active task; showing the most recent, {doc.get('task_id')} "
@@ -987,8 +1096,9 @@ def status(path: str, closed: bool = False) -> Result:
     if standing:
         lines.append("standing approvals: " + "; ".join(standing))
     out_to = {}
+    from .exceptions import live
     for e in doc.get("exceptions") or []:
-        if e.get("deferred_to") and not e.get("removed_at"):
+        if e.get("deferred_to") and not e.get("removed_at") and live(e, doc):
             out_to.setdefault(e["deferred_to"], []).append(e.get("gate"))
     for other, gs in out_to.items():
         lines.append(f"deferred to {other}: {', '.join(gs)} (it must pass them there)")
@@ -1010,4 +1120,9 @@ def status(path: str, closed: bool = False) -> Result:
     lines.append("gaps for the next move: " + ("; ".join(manifest.gaps(path)) or "none"))
     lines.append("`adlc manifest <m> --next` lists every precondition of each move")
     res.add("STS-001", INFO, "\n    ".join(lines))
+    from . import brief
+    res.add("STS-004", INFO, brief.facts(doc, path))
+    handed = brief.handoff_text(path)
+    if handed:
+        res.add("HND-003", INFO, handed)
     return res.finish()
