@@ -9,6 +9,15 @@ because Claude Code updates an installed plugin only when that version changes. 
   changed for them.
 - **MAJOR**: a change that can break a task in progress (state machine, manifest schema). Finish or restart open tasks.
 
+## 1.5.0
+
+MINOR. Module context names the ADLC that wrote it. A fresh-context finding counts only when it names a file this task changed.
+
+- `adlc drift --repo <module>` names `.adlc/` context files written by an older ADLC, or before a version was recorded (DRF-001). `adlc discover` stamps `adlc_version` on `module.yaml`. `adlc status` reports the same warning when that file is present.
+- The discover draft starts with an Index. Each line says when to open that section.
+- `adlc status` and `packets/REPO.md` list earlier commits whose message names the tracker key.
+- A fresh-context finding is recorded only when its path is in the task diff. One that does not name such a path is left out (REC-001).
+
 ## 1.4.0
 
 MINOR. A PASS records the ADLC that checked it. A required gate with no check in this module is named, and the move still stops.
