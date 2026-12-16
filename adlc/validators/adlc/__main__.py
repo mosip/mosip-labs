@@ -71,7 +71,7 @@ from . import workspace
 from . import (adapter_check, branch, branch_env, change_scope, clip, coding_standards, cold_start, coverage, dco, defect_reports, diff_coverage, discover, evals_run, evidence, expected_diff, guard, integration, manifest, migration, pack, regression, requirement_clarity, requirement_fit, robustness, scope,
                secrets_scan, skill_surface, task, test_integrity, testcase, tools, traceability, usage)
 from .apitestrig import Module, load_profile
-from .result import BLOCK, EXIT, Result
+from .result import BLOCK, EXIT, INFO, Result
 
 
 def _analysis_out(res: Result, out: str | None) -> Result:
@@ -94,6 +94,19 @@ def module_profile(module_root: str, profile: str | None) -> str:
     if not path.is_file():
         raise FileNotFoundError(f"{path} not found: onboard the module (module-onboarding) or pass --profile")
     return str(path)
+
+
+def token_count(text: str) -> int:
+    """I111: a token count as an integer or with a K/M/G suffix (`75M`, `1.5G`, `250k`), as people write budgets."""
+    raw = str(text).strip().replace("_", "").replace(",", "")
+    scale = {"k": 1_000, "m": 1_000_000, "g": 1_000_000_000}.get(raw[-1:].lower(), 1)
+    try:
+        value = float(raw[:-1] if scale > 1 else raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a token count: write 140000000, 140M or 1.5G") from None
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a positive token count")
+    return int(round(value * scale))
 
 
 def task_arg(p: argparse.ArgumentParser) -> None:
@@ -143,6 +156,7 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     from . import version as _version
     _stale = _version.stale_install()
+    _version.register()
     if _stale:
         print(_stale, file=sys.stderr)
     command: list[str] = []
@@ -238,6 +252,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("beans", help="compare which bean each injection point resolves to")
     p.add_argument("--old", dest="old_tree", required=True)
     p.add_argument("--merged", dest="merged_tree", required=True)
+    p.add_argument("--decision", dest="bean_decision", action="append", default=[],
+                   help="<Type> or <Type>=<reason>: an injected type whose new provider the person decided is right (repeatable)")
     p.add_argument("--out", dest="analysis_out", help="also write the result JSON here (evidence/beans.json, CON-002)")
     p = sub.add_parser("mocks", help="Keycloak mock checklist and a source citation on each mapping")
     p.add_argument("--repo", required=True)
@@ -284,6 +300,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--role", choices=["baseline", "candidate"], help="baseline: a non-zero exit is INFO, and gates ignore the record")
     p.add_argument("--kind", choices=["build", "unit", "component", "system", "regression", "local-run"],
                    help="which gate this record satisfies when the file name does not say so")
+    p.add_argument("--switched", action="append", default=[], metavar="PATH",
+                   help="a tracked file switched for the run and restored after it (a test gateway mapping): left out "
+                        "of the tree digest; the record's check requires it back at its staged content as of the run's start (EVD-025)")
     p = sub.add_parser("observe", help="watcher session: digest a work session's transcript since the last mark, "
                                         "wait for it to go quiet, or print the command that opens the watcher")
     p.add_argument("obs_session", help="session id, or the transcript .jsonl")
@@ -413,11 +432,14 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("as-built", help="as-built record: name the current HEAD after the checkout moved")
     p.add_argument("action", choices=["record"]); task_arg(p)
     p = sub.add_parser("approval", help="approval add, request, list, or session")
-    p.add_argument("action", choices=["add", "remove", "request", "list", "session"]); task_arg(p)
+    p.add_argument("action", choices=["add", "remove", "request", "list", "session", "batch"]); task_arg(p)
     p.add_argument("--for", dest="for_action", help="the action approved, e.g. commit_pr")
     p.add_argument("--rule", help="rule id to record in approvals.yaml, e.g. TIN-005")
-    p.add_argument("--target", help="path or evidence the rule applies to; with --for test_change, the test file "
-                                    "(several comma-separated: one record each, one command)")
+    p.add_argument("--target", help="path or evidence the rule applies to; with --for test_change or --rule, several "
+                                    "comma-separated: one record each, one command")
+    p.add_argument("--lines", dest="batch_file", help="for batch: a file of approval add/remove lines the person read")
+    p.add_argument("--sha256", dest="batch_sha", help="for batch: the first 12+ hex of the file's sha256, as shown")
+    p.add_argument("--from", dest="batch_from", type=int, default=1, help="for batch: start at this line number")
     p.add_argument("--ac", help="with --rule: the acceptance criterion the decision belongs to (e.g. AC-3)")
     p.add_argument("--file", dest="approvals_file", help="approvals.yaml to update (default: <task>/approvals.yaml)")
     p.add_argument("--approver"); p.add_argument("--reason"); p.add_argument("--scope", default="")
@@ -430,7 +452,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--targets", help="comma-separated finding ids the user named")
     p.add_argument("--gates", help="standing approval: comma-separated gates")
     p.add_argument("--expires", help="standing approval: ISO timestamp")
-    p.add_argument("--budget-limit", type=int, help="token_budget exception: the new per-task ceiling (tokens, the budget metric)")
+    p.add_argument("--budget-limit", type=token_count, metavar="TOKENS",
+                   help="token_budget exception: the new per-task ceiling (tokens, the budget metric): 140000000, 140M, 1.5G")
     p = sub.add_parser("tracker", help="tracker link, waive, or preview")
     p.add_argument("action", choices=["waive", "link", "preview"]); task_arg(p)
     p.add_argument("--approver"); p.add_argument("--reason")
@@ -439,10 +462,27 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--title", help="for link: the ticket's title")
     p.add_argument("--system", dest="tracker_system", choices=["github", "jira"],
                    help="for link: the tracker; derived from --url (github.com/.../issues/N, .../browse/KEY-1) when left out")
-    p = sub.add_parser("ac", help="ac add, import or amend: record acceptance criteria (amend: the person restates one)")
-    p.add_argument("action", choices=["add", "import", "amend"]); task_arg(p)
-    p.add_argument("--by", dest="ac_by", help="amend: the person who changed the criterion")
-    p.add_argument("--reason", dest="ac_reason", help="amend: why it changed")
+    p = sub.add_parser("budget", help="budget set: the person sets this task's usage limits (per_subagent, "
+                                      "context_warn, packet_max_chars, ...) with a reason (I118)")
+    p.add_argument("action", choices=["set"]); task_arg(p)
+    for key in ("per_state", "per_subagent", "context_warn", "context_warn_1m", "packet_max_chars", "wall_min"):
+        p.add_argument("--" + key.replace("_", "-"), dest="bud_" + key, type=token_count, metavar="N")
+    p.add_argument("--approver", dest="bud_approver"); p.add_argument("--reason", dest="bud_reason")
+    p = sub.add_parser("wait", help="wait until a log matches --until or stops changing, without a child process (I112)")
+    p.add_argument("--file", dest="wait_file", required=True)
+    p.add_argument("--until", dest="wait_until", metavar="REGEX")
+    p.add_argument("--timeout", dest="wait_timeout", type=float, default=600, metavar="SECONDS")
+    p.add_argument("--quiet", dest="wait_quiet", type=float, metavar="SECONDS", help="return once the file is unchanged this long")
+    p = sub.add_parser("ac", help="ac add, import, amend, remove or link: record acceptance criteria (amend/remove: "
+                                  "the person restates or drops one; link: its tests and code, I117)")
+    p.add_argument("action", choices=["add", "import", "amend", "remove", "link"]); task_arg(p)
+    p.add_argument("--test", dest="ac_tests", action="append", default=[],
+                   help="link: a test id (Class#method, or a rig case id with --kind system); repeat for more")
+    p.add_argument("--kind", dest="ac_kind", choices=["unit", "component", "system"], default="unit",
+                   help="link: test_ids (unit), component_test_ids or system_test_ids")
+    p.add_argument("--code", dest="ac_code", action="append", default=[], help="link: a code_refs entry, path[:line]")
+    p.add_argument("--by", dest="ac_by", help="amend/remove: the person who changed the criterion")
+    p.add_argument("--reason", dest="ac_reason", help="amend/remove: why it changed")
     p.add_argument("--ac", dest="ac_id", help="criterion id, e.g. AC-1"); p.add_argument("--text", dest="ac_text")
     p.add_argument("--file", dest="ac_file", help="for import: a packet with AC-N: text lines")
     p.add_argument("--api", action="store_true"); p.add_argument("--nfr", action="store_true")
@@ -682,7 +722,7 @@ def main(argv: list[str] | None = None) -> int:
             res = _analysis_out(config_merge(a.old_config, a.merged, a.merge_decision), a.analysis_out)
         elif a.cmd == "beans":
             from .capabilities import beans
-            res = _analysis_out(beans(a.old_tree, a.merged_tree), a.analysis_out)
+            res = _analysis_out(beans(a.old_tree, a.merged_tree, a.bean_decision), a.analysis_out)
         elif a.cmd == "mocks":
             from .capabilities import mocks
             res = _analysis_out(mocks(a.repo), a.analysis_out)
@@ -723,9 +763,12 @@ def main(argv: list[str] | None = None) -> int:
             res = http_contract.report_claims(a.report_file)
         elif a.cmd == "show":
             res = evidence.show(a.record)
+        elif a.cmd == "wait":
+            from .waitfile import wait
+            res = wait(a.wait_file, a.wait_until, a.wait_timeout, a.wait_quiet)
         elif a.cmd == "run":
             res = evidence.capture(a.repo, a.out, command, a.report, a.cwd, a.env, a.timeout, a.fail_on,
-                                   a.stall, a.role, a.kind, caller=os.getcwd())
+                                   a.stall, a.role, a.kind, caller=os.getcwd(), switched=a.switched)
         elif a.cmd == "observe":
             from .observe import main_observe
             return main_observe(a)
@@ -813,7 +856,7 @@ def main(argv: list[str] | None = None) -> int:
             from . import slices
             res = slices.run(a.action, a.manifest, units=a.units, unit_id=a.slice_id, mode=a.mode, text=a.text,
                              repo=a.repo, base=a.base, packet=a.packet, heading=a.heading, to=a.rewind_to, note=a.note)
-        elif a.cmd in ("status", "review", "approval", "limitation", "tracker", "ac", "scope", "decision", "decide", "packet", "refs",
+        elif a.cmd in ("status", "review", "approval", "limitation", "tracker", "ac", "budget", "scope", "decision", "decide", "packet", "refs",
                        "fresh-review", "as-built",
                        "results", "impl", "triage", "input-readiness", "quality-gate", "paths", "batch", "test-plan"):
             from . import records
@@ -847,6 +890,14 @@ def main(argv: list[str] | None = None) -> int:
                 res = records.ac_import(path, a.ac_file or "")
             elif a.cmd == "ac" and a.action == "amend":
                 res = records.ac_amend(path, a.ac_id or "", a.ac_text or "", a.ac_by or "", a.ac_reason or "")
+            elif a.cmd == "budget":
+                res = records.budget_set(path, {k[4:]: v for k, v in vars(a).items() if k.startswith("bud_")
+                                                and k not in ("bud_approver", "bud_reason")},
+                                         a.bud_approver or "", a.bud_reason or "")
+            elif a.cmd == "ac" and a.action == "link":
+                res = records.ac_link(path, a.ac_id or "", a.ac_tests, a.ac_kind, a.ac_code)
+            elif a.cmd == "ac" and a.action == "remove":
+                res = records.ac_remove(path, a.ac_id or "", a.ac_by or "", a.ac_reason or "")
             elif a.cmd == "ac":
                 res = records.ac_add(path, a.ac_id or "", a.ac_text or "", a.api, a.nfr)
             elif a.cmd == "results":
@@ -894,11 +945,15 @@ def main(argv: list[str] | None = None) -> int:
                 res = records.approval_request(path, a.for_action or "", a.scope)
             elif a.cmd == "approval" and a.action == "session":
                 res = records.session_reset(path, a.session_id or "")
+            elif a.cmd == "approval" and a.action == "batch":
+                res = _approval_batch(a)
             elif a.cmd == "approval" and a.action == "remove":
                 if not a.approver or not a.reason:
                     res = Result("approval-remove", inputs={"manifest": path})
                     res.add("REC-001", BLOCK, "pass --approver and --reason")
                     res.finish()
+                elif a.for_action and not a.gate:      # B170: retire an incomplete approval record
+                    res = records.approval_retire(path, a.for_action, a.approver, a.reason)
                 else:
                     res = records.approval_remove(path, a.gate or "", a.approver, a.reason)
             elif a.cmd == "approval" and a.rule:
@@ -909,7 +964,12 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     from .expected_diff import add_rule
                     target = a.approvals_file or str(Path(path).parent / "approvals.yaml")
-                    res = add_rule(target, a.rule, a.target or "", a.approver, a.reason, a.ac)
+                    # I121: several targets, one reason, one command (batch C needed 12 lines for 12 moved tests)
+                    items = [t.strip() for t in (a.target or "").split(",") if t.strip()] or [""]
+                    done = [add_rule(target, a.rule, t, a.approver, a.reason, a.ac) for t in items]
+                    res = next((r for r in done if r.status != "PASS"), None) or done[-1]
+                    if res.status == "PASS" and len(done) > 1:
+                        res.summary = f"recorded {a.rule} for {len(done)} targets in {Path(target).name}"
             elif a.cmd == "approval":
                 if not a.approver or not a.reason:
                     res = Result("approval-add", inputs={"manifest": path})
@@ -1023,6 +1083,73 @@ def main(argv: list[str] | None = None) -> int:
     out = res.to_json() if a.json else res.to_text()
     sys.stdout.buffer.write((out + "\n").encode("utf-8"))
     return EXIT[res.status]
+
+
+def _approval_batch(a) -> Result:
+    """I121: the person records a stage's approvals with one command. The agent writes the lines to a file and shows
+    them with the file's sha256; the person runs `approval batch --lines <file> --sha256 <hex>`. A file changed after
+    it was shown does not match and nothing runs. Only `approval add` / `approval remove` lines for this task are
+    accepted, and each runs exactly as if typed, with every check it has alone (an agent approver, a subagent, a missing
+    field). The first line that fails stops the batch; `--from N` resumes there after it is fixed."""
+    import hashlib
+    import shlex
+    res = Result("approval-batch", inputs={"file": a.batch_file or "", "task": a.task_id or a.manifest or ""})
+    if not a.batch_file or not a.batch_sha:
+        res.add("REC-001", BLOCK, "pass --lines <file> and --sha256 <the first 12+ hex shown with it>")
+        return res.finish()
+    if not a.task_id:
+        res.add("REC-001", BLOCK, "pass --id <task>: every line must be for that task")
+        return res.finish()
+    try:
+        raw = Path(a.batch_file).read_bytes().replace(b"\r\n", b"\n")
+    except OSError as e:
+        res.add("REC-001", BLOCK, f"cannot read {a.batch_file}: {e}")
+        return res.finish()
+    digest = hashlib.sha256(raw).hexdigest()
+    want = a.batch_sha.strip().lower()
+    if len(want) < 12 or not digest.startswith(want):
+        res.add("APR-004", BLOCK, f"{a.batch_file} has sha256 {digest[:12]}, not {want[:12]}: it is not the file you "
+                                  "were shown; read it again before running it")
+        return res.finish()
+    plan = []
+    for n, line in enumerate(raw.decode("utf-8").splitlines(), 1):
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        try:
+            words = shlex.split(text)
+            ops = [w for w in shlex.shlex(text, posix=True, punctuation_chars=True) if w and set(w) <= set("();<>|&")]
+        except ValueError as e:
+            res.add("REC-001", BLOCK, f"line {n} does not parse: {e}")
+            return res.finish()
+        at = next((i for i, w in enumerate(words) if w == "approval"), None)
+        argv = words[at:] if at is not None else []
+        if not argv or len(argv) < 2 or argv[1] not in ("add", "remove") or argv[1:].count("--id") != 1 \
+                or argv[argv.index("--id") + 1] != a.task_id or "--manifest" in argv or "--json" in argv \
+                or "--lines" in argv or ops or any("`" in w or "$(" in w for w in words):
+            res.add("REC-001", BLOCK, f"line {n} is not one `approval add|remove --id {a.task_id} ...` command: {text[:100]}")
+            return res.finish()
+        plan.append((n, argv))
+    if not plan:
+        res.add("REC-001", BLOCK, f"{a.batch_file} has no approval lines")
+        return res.finish()
+    ran = 0
+    for n, argv in plan:
+        if n < a.batch_from:
+            continue
+        sys.stdout.buffer.write(f"-- line {n}\n".encode("utf-8"))
+        sys.stdout.flush()
+        try:
+            code = main(argv)
+        except SystemExit as e:                   # argparse refused the line
+            code = e.code if isinstance(e.code, int) else 2
+        if code != 0:
+            res.add("REC-001", BLOCK, f"line {n} failed; lines before it are recorded. Fix it, then run the batch "
+                                      f"again with --from {n} (and the new --sha256)")
+            return res.finish()
+        ran += 1
+    res.add("REC-002", INFO, f"{ran} approval line(s) recorded from {Path(a.batch_file).name} (sha256 {digest[:12]})")
+    return res.finish()
 
 
 if __name__ == "__main__":

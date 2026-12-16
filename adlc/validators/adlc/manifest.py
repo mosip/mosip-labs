@@ -331,7 +331,13 @@ def _semantic(doc: dict, res: Result) -> None:
     for rec in doc.get("approvals", []) + doc.get("exceptions", []):
         missing = [k for k in APPROVAL_FIELDS if not rec.get(k)]
         if missing:
-            res.add("MAN-005", BLOCK, f"approval/exception for {rec.get('action', '?')} missing {', '.join(missing)}")
+            in_exc = rec in doc.get("exceptions", [])
+            res.add("MAN-005", BLOCK, f"{'exception' if in_exc else 'approval'} for {rec.get('action', '?')}"
+                                      f"{' on ' + str(rec.get('gate')) if in_exc and rec.get('gate') else ''} "
+                                      f"missing {', '.join(missing)}",
+                    remediation=f"the person retires the incomplete record: adlc approval remove --for "
+                                f"{rec.get('action', '?')} --approver <person> --reason <why>; then re-record it with "
+                                "every field if it is still needed")
         who = str(rec.get("approver", "")).lower()
         if rec.get("approver_type") == "agent" or who in agents or who.startswith("agent:"):
             res.add("MAN-010", BLOCK, f"{rec.get('action', '?')} approved by {rec.get('approver')!r}: "
@@ -1257,16 +1263,41 @@ def _base_tree(repo: str, base: str) -> Path | None:
     return dest
 
 
+def _repo_renames(repo: str, base: str) -> dict[str, str]:
+    """B187: moved path -> path at base, both as the practice scans name them (relative to `repo` for the branch, to
+    the archive root, the git top, for the base). {} when git cannot say."""
+    from .gitio import rename_sources, top
+    try:
+        root = top(repo)
+        prefix = Path(repo).resolve().relative_to(root.resolve()).as_posix()
+        pairs = rename_sources(repo, base)
+    except (RuntimeError, OSError, ValueError):
+        return {}
+    lead = "" if prefix in ("", ".") else prefix + "/"
+    return {new[len(lead):]: old for new, old in pairs.items() if new.startswith(lead)}
+
+
 def _keys(message: str) -> set[str]:
     return {k.strip() for k in message.split(":", 1)[-1].split(",") if k.strip()}
 
 
-def _only_new(findings: list, base_findings: list, base: str) -> list:
+def _renamed(message: str, renames: dict[str, str]) -> str:
+    """B187: the message as the base scan wrote it, when it names a file this task moved (`<path>: ...`)."""
+    name, sep, rest = message.partition(": ")
+    return f"{renames[name]}{sep}{rest}" if sep and name in renames else message
+
+
+def _only_new(findings: list, base_findings: list, base: str, renames: dict[str, str] | None = None) -> list:
     """BLOCK findings this task introduced; ones already present at `base` become WARN (history, a follow-up).
 
     A finding is pre-existing when the base scan reports the same rule and message. ROLE-001 lists keys, so only the
     keys missing on the branch but present on the base are compared, and the finding keeps just the new keys.
+
+    B187: `renames` (moved path -> its path at base, `gitio.rename_sources`) lets a finding in a moved file match the
+    base finding under the file's old name, as robustness and coding-standards already do. Without it, a service
+    merge that moves a whole module blocked COMMIT_PR on every finding the module already had.
     """
+    renames = renames or {}
     seen = {(f.rule_id, f.message) for f in base_findings if f.severity == BLOCK}
     base_roles = set().union(*[_keys(f.message) for f in base_findings if f.rule_id == "ROLE-001"] or [set()])
     out = []
@@ -1283,6 +1314,10 @@ def _only_new(findings: list, base_findings: list, base: str) -> list:
         elif (f.rule_id, f.message) in seen:
             f.severity = WARN
             f.message += f" (already on base {base[:12]}: not introduced by this task)"
+        elif (f.rule_id, _renamed(f.message, renames)) in seen:
+            f.severity = WARN
+            old = _renamed(f.message, renames).partition(": ")[0]
+            f.message += f" (already on base {base[:12]} as {old}, moved by this task: not introduced by it)"
         out.append(f)
     return out
 
@@ -1327,7 +1362,8 @@ def _practice(doc: dict, res: Result, manifest_path: str = "") -> None:
         probe = run(path, decisions)
         base = _repo_base(doc, entry)
         tree = _base_tree(path, base) if base else None
-        found = _only_new(probe.findings, run(str(tree), decisions).findings, base) if tree is not None             else [f for f in probe.findings if f.severity == BLOCK]
+        found = (_only_new(probe.findings, run(str(tree), decisions).findings, base, _repo_renames(path, base))
+                 if tree is not None else [f for f in probe.findings if f.severity == BLOCK])
         res.findings.extend(_rule_approved(manifest_path, found))
 
 

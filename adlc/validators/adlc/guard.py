@@ -67,6 +67,8 @@ DENY_RULE = {
     "deny_rm": ("GRD-002", "rm -rf outside a temp or scratch folder is refused: use git rm -r for tracked files and show git clean -n to the user"),
     "deny_exclude": ("GRD-004", "editing .gitignore, .git/info/exclude or .git/config changes what evidence and scans see"),
     "deny_manifest": ("GRD-004", "task-manifest.json is written only by adlc commands, not by a shell redirect or script"),
+    "deny_tail_null": ("GRD-023", "`tail -f /dev/null` never exits and leaks a process per call on Git Bash: wait with "
+                                  "`adlc wait --file <log> --until <regex> --timeout <s>`"),
 }
 
 # These stay denied when ADLC=off. Ordinary edits still follow the session switch.
@@ -87,6 +89,15 @@ RAW_SUITE = re.compile(
     r"npm(\.cmd)?\s+t(est)?\b|pytest\b|gradlew?(\.bat)?\s+test\b)",
     re.I,
 )
+# I112: `read -t 5 < <(tail -f /dev/null)` as a sleep. Each call leaves `tail -f /dev/null` running on Git Bash.
+TAIL_NULL = re.compile(r"\btail(\.exe)?\s+(?:-\S+\s+)*?(-[a-z]*f[a-z]*|--follow\S*)\s+(?:-\S+\s+)*/dev/null\b")
+
+# B181: a deploy is a helm/kubectl command that changes a cluster (install, upgrade, apply, ...), read from the code
+# outside quotes, so neither a commit message nor `helm template -f values-live.yaml` is one. The environment word is
+# read with its quotes, so `--kube-context "prod"` is refused too (it slipped through when quotes were dropped).
+PROD_DEPLOY = re.compile(r"(^|[;&|(]|\s)(helm|kubectl)(\.exe)?\s+(?:\S+\s+)*?(install|upgrade|apply|create|delete|"
+                         r"rollout|replace|patch|scale|set|uninstall|rollback|edit|annotate|label)\b")
+
 DUMP_CMD = re.compile(
     r"(^|[\s;&|])(cat|type|less|more|get-content|gc)(\.exe)?\s+",
     re.I,
@@ -192,7 +203,7 @@ def classify_shell(command: str) -> str:
     parts = _segments(_drop_data_heredocs(text))      # a `;` in packet text must not split it from its `cat` (B99)
     if len(parts) > 1:
         rank = ("deny_hooks", "deny_force", "deny_destructive", "deny_delete", "deny_stash", "deny_merge",
-                "deny_prod", "deny_os", "deny_rm", "deny_exclude", "deny_manifest", "deny_dump", "deny_raw_suite",
+                "deny_prod", "deny_os", "deny_rm", "deny_exclude", "deny_manifest", "deny_tail_null", "deny_dump", "deny_raw_suite",
                 "commit", "push", "pr", "pr_edit", "other")
         found = {_classify_one(part, text) for part in parts}
         return next(name for name in rank if name in found)
@@ -290,6 +301,26 @@ def _git_calls(low: str) -> str:
     return "\n".join(m.group(0) for m in GIT_CALL.finditer(low))
 
 
+def _rm_rf(low: str) -> bool:
+    """`rm` with both a recursive and a force option. B192: the options are words of the rm command itself; before,
+    any `-...r` and `-...f` in the line counted, so `git rm admin/admin-service/.../META-INF/MANIFEST.MF` (`-service`,
+    `-inf`) and `git rm -f <file>` were refused as `rm -rf`. `git rm` removes tracked files only, which HEAD still
+    holds, and is the way the deny message itself points to."""
+    for seg in re.split(r"[;&|\n]+", low):
+        words = [w.strip("\"'`()") for w in seg.split()]
+        at = next((i for i, w in enumerate(words) if w in ("rm", "rm.exe", "/bin/rm", "/usr/bin/rm")
+                   and "git" not in words[:i]), None)      # `git [-C dir] rm` is git; `bash -c "rm -rf x"` is not
+        if at is None:
+            continue
+        opts = [w for w in words[at + 1:] if w.startswith("-") and not w.startswith("--")]
+        longs = [w for w in words[at + 1:] if w.startswith("--")]
+        recursive = any("r" in w[1:] for w in opts) or "--recursive" in longs
+        force = any("f" in w[1:] for w in opts) or "--force" in longs
+        if recursive and force:
+            return True
+    return False
+
+
 def _classify_one(text: str, context: str = "") -> str:
     raw = _drop_data_heredocs(text).lower()
     if "task-manifest.json" in raw and _writes_manifest(raw):
@@ -316,7 +347,9 @@ def _classify_one(text: str, context: str = "") -> str:
             return "deny_delete"
     if re.search(r"\bgh(\.exe)?\s+pr\s+merge\b", low):
         return "deny_merge"
-    if re.search(r"\b(helm|kubectl)\b", low) and re.search(r"\b(prod|production|live)\b", low):
+    if TAIL_NULL.search(raw):
+        return "deny_tail_null"
+    if PROD_DEPLOY.search(low) and re.search(r"\b(prod|production|live)\b", raw):
         return "deny_prod"
     if not _adlc_wrapped(low):
         if DUMP_CMD.search(low) and DUMP_NAME.search(low):
@@ -325,8 +358,8 @@ def _classify_one(text: str, context: str = "") -> str:
             return "deny_raw_suite"
     if OS_CMD.search(low) or ("executionpolicy" in low and "bypass" in low):
         return "deny_os"
-    if ((re.search(r"(^|[\s;&|])rm(\.exe)?\s+", low) and re.search(r"-[a-z]*r", low) and re.search(r"-[a-z]*f|--force\b", low))
-            or (re.search(r"\bremove-item\b", low) and "recurse" in low and "force" in low)) and not _rm_only_scratch(text, context):
+    if (_rm_rf(low) or (re.search(r"\bremove-item\b", low) and "recurse" in low and "force" in low)) \
+            and not _rm_only_scratch(text, context):
         return "deny_rm"
     if re.search(r"(\.git/info/exclude|\.git/config|(^|[\s/])\.gitignore)\b", low) and re.search(
             r"(>>|>|tee\b|sed\s+-[a-z]*i|set-content|add-content|out-file)", low):
@@ -413,6 +446,9 @@ PERSON_DECISION = re.compile(
 _DECISION_VERBS = (
     (re.compile(r"^decide\b(?=.*\s--apply\b)", re.S), "decide --apply"),
     (re.compile(r"^approval\s+add\b"), "approval add"),
+    (re.compile(r"^approval\s+remove\b"), "approval remove"),
+    (re.compile(r"^approval\s+batch\b"), "approval batch"),
+    (re.compile(r"^budget\s+set\b"), "budget set"),
     (re.compile(r"^tracker\s+(?:link|waive)\b"), "tracker link/waive"),
     (re.compile(r"^limitation\s+add\b"), "limitation add"),
     (re.compile(r"^regression-decision\b"), "regression-decision"),
@@ -421,7 +457,7 @@ _DECISION_VERBS = (
 )
 
 
-_ANY_VERB = re.compile(r"(?:^|[\s'\"])(decide\s[^\n;|&]*--apply\b|approval\s+add\b|tracker\s+(?:link|waive)\b"
+_ANY_VERB = re.compile(r"(?:^|[\s'\"])(decide\s[^\n;|&]*--apply\b|approval\s+(?:add|remove|batch)\b|budget\s+set\b|tracker\s+(?:link|waive)\b"
                        r"|limitation\s+add\b|regression-decision\b|decision\s+(?:add|reopen)\b|ac\s+amend\b)")
 
 
@@ -699,6 +735,7 @@ def _shell_writes_adlc(command: str) -> str:
         r = root.as_posix()
         if len(r) > 2 and r[1] == ":":
             forms.add(f"/{r[0].lower()}{r[2:]}")              # Git Bash: D:/x -> /d/x
+        scripts = _script_texts(command)
         for form in forms:
             esc = re.escape(form)
             if re.search(_WRITE_INTO + esc, text, re.I):
@@ -707,7 +744,43 @@ def _shell_writes_adlc(command: str) -> str:
                 if re.search(esc, part, re.I) and (re.search(r"\bsed\b.*\s-[a-zA-Z]*i\b", part)
                                                    or re.search(r"(^|\s)(cp|mv|Copy-Item|Move-Item)\s", part)):
                     return form
+            # B183: the same session changed ADLC through `python fix.py` / `python - <<EOF` and made a branch there.
+            named = re.sub(r"(" + esc + r"/bin/adlc(\.cmd)?\b|\b(cd|pushd|Set-Location)\s+['\"]?" + esc
+                           + r"(/validators)?/?(?=['\"]?(\s|$)))", " ", text, flags=re.I)   # running adlc is not a write
+            if re.search(esc, named, re.I) and INTERPRETER.search(text) and CODE_WRITE.search(named):
+                return form
+            inside = False
+            for part in re.split(r"\|\||&&|[;|\n]", text):
+                if re.search(r"(^|\s)(cd|pushd|Set-Location)\s+['\"]?" + esc, part, re.I):
+                    inside = True
+                elif re.search(r"(^|\s)(cd|pushd|Set-Location)\s", part, re.I):
+                    inside = False
+                if GIT_CHANGE.search(part) and (inside or re.search(r"\bgit\s+-C\s+['\"]?" + esc, part, re.I)):
+                    return form
+            for body in scripts:
+                if re.search(esc, body, re.I) and (CODE_WRITE.search(body) or GIT_CHANGE.search(body)):
+                    return form
     return ""
+
+
+# B183: what changes files or the repository when it runs: a write call in a script, or a git command that moves HEAD,
+# makes a branch, or writes a commit or patch. Read-only git (status, log, diff, show) is not here.
+CODE_WRITE = re.compile(r"(open\s*\([^)]*['\"][rb]*[wax+]|\.write_text\s*\(|\.write_bytes\s*\(|\.write\s*\(|shutil\.(copy|move)"
+                        r"|os\.(replace|rename|remove)|Set-Content|Out-File|writeFileSync|fs\.write)", re.I)
+GIT_CHANGE = re.compile(r"\bgit\b[^;&|\n]*?\s(checkout\s+-[bB]|switch\s+-[cC]|branch\s+(?!-)[\w./-]+|commit|apply|am|"
+                        r"cherry-pick|merge|rebase|reset|restore|revert|worktree\s+add|checkout\s+(?!--?\s)\S+)\b")
+INTERPRETER = re.compile(r"(^|[\s;&|(])(python3?|py|node|pwsh|powershell|ruby|perl)(\.exe)?\s", re.I)
+
+
+def _script_texts(command: str) -> list[str]:
+    """The text of each script file the command runs (`python fix.py`, `bash x.sh`), normalised to forward slashes."""
+    out = []
+    for word in re.findall(r"""['"]?([^\s'";|&]+\.(?:py|ps1|sh|js|rb|pl))['"]?""", command):
+        try:
+            out.append(Path(word).read_text(encoding="utf-8", errors="replace").replace("\\", "/"))
+        except OSError:
+            continue
+    return out
 
 
 SOURCE_PATH = r"(?i)(src/|[/\\]test[/\\]|test/)"
@@ -798,11 +871,11 @@ def post_shell(manifest_path: str, cwd: str | None = None) -> Result:
         res.add("GRD-001", BLOCK, f"cannot read task manifest: {e}")
         return res.finish()
     approved = (doc.get("scope") or {}).get("approved_paths") or []
-    grants = [a for a in doc.get("approvals") or [] if a.get("action") == "scope_change"
-              and all(a.get(k) for k in ("approver", "reason", "scope", "timestamp"))]
+    from .change_scope import scope_grants
+    grants = scope_grants(doc)                     # scope_change items and the approved plan's named areas (I127)
 
     def granted(path: str) -> bool:
-        return any(_match(path, g) for a in grants for g in str(a.get("scope", "")).replace(",", " ").split())
+        return any(_match(path, g) for _, g in grants)
 
     seen_file = Path(manifest_path).with_name(".guard-post-seen")
     try:
@@ -934,14 +1007,13 @@ def _check_write(path: str, manifest_path: str | None = None, cwd: str | None = 
                             "A person records an exception on gate frozen_file whose scope names the path")
         return res.finish()
     approved = doc.get("scope", {}).get("approved_paths") or []
-    grants = [a for a in doc.get("approvals", []) if a.get("action") == "scope_change"
-              and all(a.get(k) for k in ("approver", "reason", "scope", "timestamp"))]
+    from .change_scope import scope_grants
+    grants = scope_grants(doc)                     # scope_change items and the approved plan's named areas (I127)
 
     def granted(item: str) -> str | None:
-        for a in grants:
-            for g in str(a.get("scope", "")).replace(",", " ").split():
-                if _match(item, g):
-                    return a["approver"]
+        for who, g in grants:
+            if _match(item, g):
+                return who
         return None
 
     if not approved:

@@ -21,6 +21,8 @@ a stack that does not build or start fails before any suite runs, and triage is 
   REG-007  code task QUALITY_GATE -> COMMIT_PR: no passing evidence/full-regression*.json (`adlc regression --out`),
            or one without report hashes / commit, comparing a report with itself, or run at another commit
   REG-008  no passing full-regression record whose candidate report is inside a declared system-test suite
+  PLN-001  (WARN) leaving IMPLEMENTATION_PLAN: two or more batches before the last make a full test-suite run their
+           exit; targeted runs per batch, the full suite once at the end (I120)
   PKT-004  code task leaving a specialist state: packets/<STATE>.md does not name an ADLC Framework specialist (agent, context_id)
 
 What stays honour-system: a record with every field could still be typed by hand, and a packet can name an agent that
@@ -347,6 +349,8 @@ def enforce(manifest_path: str, to_state: str, doc: dict, res: Result) -> None:
         _baseline_unit(manifest_path, doc, res)
     if src == "DESIGN":
         _require_packet(manifest_path, "DESIGN", doc, res, why="leaving DESIGN")
+    if src == "IMPLEMENTATION_PLAN":
+        _plan_test_cadence(manifest_path, res)
     if src in SPECIALIST_STATES:
         _require_specialist_packet(manifest_path, src, doc, res)
     if src == "SYSTEM_TEST_EXECUTION":
@@ -373,6 +377,46 @@ def enforce(manifest_path: str, to_state: str, doc: dict, res: Result) -> None:
             res.add("PKT-003", BLOCK, "SYSTEM_TEST_EXECUTION needs reviews.reviewers for both reviews (different context ids)")
         elif a.lower() == b.lower():
             res.add("PKT-003", BLOCK, "fresh-context reviewer context_id matches review 1 (MAN-011 / new chat)")
+
+
+FULL_RUN = re.compile(r"(?i)\bfull[- ](?:test[- ])?suite\b|\bwhole (?:test )?suite\b|\bfull[- ]regression\b"
+                      r"|\bfull-[A-Za-z0-9]+\.json\b|\ball (?:unit )?tests\b")
+BATCH_HEAD = re.compile(r"(?m)^(#{2,6}) +(.*)$")
+
+
+def plan_batches(text: str) -> list[tuple[str, bool]]:
+    """(heading, names a full-suite run) per batch section of an implementation plan: a `### A.` / `### 3)` heading
+    (level 3 or deeper), or any heading that starts with "Batch"."""
+    heads = list(BATCH_HEAD.finditer(text))
+    out = []
+    for i, m in enumerate(heads):
+        level, title = len(m.group(1)), m.group(2).strip()
+        is_batch = title.lower().startswith("batch") or (level >= 3 and re.match(r"[A-Z0-9]{1,2}[.):]\s", title))
+        if not is_batch:
+            continue
+        body = text[m.end():heads[i + 1].start() if i + 1 < len(heads) else len(text)]
+        out.append((title, bool(FULL_RUN.search(body))))
+    return out
+
+
+def _plan_test_cadence(manifest_path: str, res: Result) -> None:
+    """I120: HOTLIST-INTO-ADMIN's plan made "full suite, 0 new failures" every batch's exit, so each batch ran the
+    whole suite (8-18 min, plus re-runs). quality-gates.yaml: targeted runs while iterating, full_regression once
+    before commit. A warning, not a block: a batch that changes shared code may need its own full run."""
+    plan = Path(manifest_path).parent / "packets" / "IMPLEMENTATION_PLAN.md"
+    try:
+        batches = plan_batches(plan.read_text(encoding="utf-8"))
+    except OSError:
+        return
+    early = [title for title, full in batches[:-1] if full]
+    if len(batches) >= 3 and len(early) >= 2:
+        names = ", ".join(t.split(" ", 1)[0].rstrip(".):") for t in early)
+        res.add("PLN-001", WARN, f"the plan runs the full test suite in {len(early)} of {len(batches)} batches before "
+                                 f"the last ({names}); each full run is minutes the person waits",
+                path="packets/IMPLEMENTATION_PLAN.md",
+                remediation="per batch, the targeted tests and context tests; the full suite once after the last "
+                            "batch (unit_tests / full_regression read it), and after a batch that changes shared code "
+                            "(security filters, exception handling, serialization, configuration loading) only")
 
 
 def _keep_round(dest: Path, new_text: str) -> str:
@@ -410,16 +454,14 @@ def build_fresh(manifest_path: str) -> Result:
     if not rows:
         lines.append("- (no implementation_review findings recorded)")
     lines += ["", "Diff stat:"]
-    for entry in (doc.get("scope") or {}).get("repositories") or []:
-        path = entry.get("path") or ""
-        base = (doc.get("scope") or {}).get("base_commit") or entry.get("baseline_commit") or ""
-        if not path or not base:
-            continue
-        try:
-            from .gitio import git
-            lines.append(git(path, "diff", "--stat", base).strip() or "(empty)")
-        except (RuntimeError, OSError) as e:
-            lines.append(str(e))
+    repos = [(entry.get("path") or "", (doc.get("scope") or {}).get("base_commit") or entry.get("baseline_commit") or "")
+             for entry in (doc.get("scope") or {}).get("repositories") or []]
+    repos = [(path, base) for path, base in repos if path and base]
+    # B184: a 1000-file merge gave a 116k-char --stat, over packet_max_chars, so PKT-001 blocked the packet this
+    # command writes. Each repository's stat gets an equal share of half the cap; past it, a per-folder summary.
+    room = max(2000, load_budget(doc).get("packet_max_chars", 20000) // 2 // max(1, len(repos)))
+    for path, base in repos:
+        lines.append(_diff_stat(path, base, room))
     dest = packet_path(manifest_path, "FRESH_CONTEXT_REVIEW")
     dest.parent.mkdir(parents=True, exist_ok=True)
     text = "\n".join(lines) + "\n"
@@ -428,6 +470,29 @@ def build_fresh(manifest_path: str) -> Result:
     res.add("PKT-008", INFO, f"wrote {dest.name} without resolution prose"
             + (f"; the previous round is kept as {kept}" if kept else ""))
     return res.finish()
+
+
+def _diff_stat(path: str, base: str, room: int) -> str:
+    """`git diff --stat` when it fits in `room` chars; else the totals and the changed-file share per folder."""
+    from .gitio import git
+    try:
+        full = git(path, "diff", "--stat", base).strip() or "(empty)"
+        if len(full) <= room:
+            return full
+        total = git(path, "diff", "--shortstat", base).strip()
+        folders = git(path, "diff", "--dirstat=files,1,cumulative", base).rstrip().splitlines()
+    except (RuntimeError, OSError) as e:
+        return str(e)
+    out = [f"(full --stat is {len(full)} chars, over {room}; summarised per folder: share of changed files)", total]
+    used = sum(len(x) + 1 for x in out) + 120
+    for i, row in enumerate(folders):
+        if used + len(row) + 1 > room:
+            out.append(f"... {len(folders) - i} more folders")
+            break
+        out.append(row)
+        used += len(row) + 1
+    out.append(f"Full list: git -C <repo> diff --stat {base}")
+    return "\n".join(out)
 
 
 def prefetch(manifest_path: str, urls: list[str]) -> Result:

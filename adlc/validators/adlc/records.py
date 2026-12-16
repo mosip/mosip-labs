@@ -340,7 +340,9 @@ def packet_submit(path: str, state: str, agent: str, context_id: str) -> Result:
     if size > cap:
         res.add("USE-007", BLOCK, f"packets/{state}.md (with {state}-*.md) is {size} chars, over packet_max_chars {cap}",
                 remediation=f"keep ACs, FAIL findings and open questions in packets/{state}.md; move the detailed "
-                            "facts to packets/FACTS.md (file:line facts the next agents read), then submit again")
+                            "facts to packets/FACTS.md (file:line facts the next agents read), then submit again; if the "
+                            "person wants the larger packet, they run `adlc budget set --packet-max-chars <n> --approver "
+                            "<name> --reason <why>` (never a script that edits the manifest)")
         return res.finish()
     evidence_paths = []
     for token in re.findall(r"evidence/[\w./-]+\.json", text.replace("\\", "/")):
@@ -355,7 +357,7 @@ APPROVAL_ACTIONS = frozenset({
     "design", "scope_change", "commit_pr", "push_and_pr", "deploy", "base_branch", "escalation_decision",
     "create_tracker_item", "create_tracker_subtasks", "tracker_comment", "tracker_waiver", "subtasks_waiver",
     "onboarding_review", "migration_review", "tool_permission", "regression_fix", "gate_exception",
-    "standing", "worktree_exception", "test_change", "coverage_decision", "foreign_commit",
+    "standing", "worktree_exception", "test_change", "coverage_decision", "foreign_commit", "plan",
 })
 
 
@@ -476,6 +478,48 @@ def session_reset(path: str, session_id: str) -> Result:
     return _save(path, doc, res, f"session {session_id}; {ended} later allow(s) ended")
 
 
+BUDGET_KEYS = ("per_state", "per_subagent", "context_warn", "context_warn_1m", "packet_max_chars", "wall_min")
+
+
+def budget_set(path: str, values: dict[str, int], approver: str, reason: str) -> Result:
+    """I118: the person sets a task's usage.budget overlay. HOTLIST-INTO-ADMIN had no command for per_subagent,
+    context_warn or packet_max_chars, so the agent wrote three Python scripts into its scratchpad and the person ran them
+    against task-manifest.json, around MAN-023. Each change is kept in usage.budget_changes with who, why and the old
+    value. per_task stays a token_budget exception (`approval add --budget-limit`), as it always was."""
+    res = Result("budget-set", inputs={"manifest": path, "values": dict(values)})
+    values = {k: v for k, v in (values or {}).items() if v is not None}
+    if not values:
+        res.add("REC-001", BLOCK, "pass at least one of: " + ", ".join(f"--{k.replace('_', '-')}" for k in BUDGET_KEYS))
+        return res.finish()
+    unknown = sorted(set(values) - set(BUDGET_KEYS))
+    if unknown:
+        res.add("REC-001", BLOCK, f"not a task budget setting: {', '.join(unknown)}")
+        return res.finish()
+    if not approver or not reason:
+        res.add("REC-001", BLOCK, "budget set needs --approver <person> and --reason")
+        return res.finish()
+    if _is_agent(approver):
+        res.add("MAN-010", BLOCK, f"{approver!r} is an agent: a budget limit is the person's decision")
+        return res.finish()
+    if os.environ.get("ADLC_SUBAGENT") == "1":
+        res.add("APR-003", BLOCK, "a budget limit is set only from a human terminal",
+                remediation="the person runs adlc budget set; a subagent cannot")
+        return res.finish()
+    if any(int(v) < 1 for v in values.values()):
+        res.add("REC-001", BLOCK, "a budget value is a positive number")
+        return res.finish()
+    doc = _load(path)
+    usage = doc.setdefault("usage", {})
+    budget = usage.setdefault("budget", {})
+    log = usage.setdefault("budget_changes", [])
+    when = _now()
+    for key, value in sorted(values.items()):
+        log.append({"key": key, "from": budget.get(key), "to": int(value), "by": approver, "reason": reason, "at": when})
+        budget[key] = int(value)
+        res.add("REC-002", INFO, f"usage.budget.{key} = {int(value):,} by {approver}")
+    return _save(path, doc, res, "task budget set by " + approver)
+
+
 def approval_add(path: str, action: str, approver: str, reason: str, scope: str, gate: str | None = None,
                  exception: bool = False, follow_up: str | None = None, no_follow_up: str | None = None,
                  evidence: str | None = None, targets: list[str] | None = None,
@@ -541,6 +585,17 @@ def _approval_add_locked(path, action, approver, reason, scope, gate, exception,
         return res.finish()
     settle_requests(doc)
     rec = {"action": action, "approver": approver, "approver_type": "human", "reason": reason, "scope": scope, "timestamp": _now()}
+    if action == "plan":
+        # I127: the person approves the plan as it stands. Its approved_paths are copied, so a path added afterwards is
+        # not approved by this yes. The copy grants the plan's named sensitive areas (no scope_change per file) and
+        # lets new and moved tests under it into the test freeze (no test_change per file); an edit to an accepted
+        # test still needs its own test_change.
+        covers = list((doc.get("scope") or {}).get("approved_paths") or [])
+        if not covers:
+            res.add("REC-001", BLOCK, "a plan approval covers scope.approved_paths, and it is empty: the plan lists "
+                                      "them first (adlc scope set --path ...)")
+            return res.finish()
+        rec["covers"] = covers
     if for_later:
         rec["for_later"] = True
         rec["session"] = doc.get("session_id")
@@ -636,6 +691,41 @@ def approval_remove(path: str, gate: str, approver: str, reason: str) -> Result:
     return _save(path, doc, res, f"exception on {gate} removed by {approver}")
 
 
+def approval_retire(path: str, action: str, approver: str, reason: str) -> Result:
+    """B170: retire approval records of one action that lack a required field. A test_change recorded before B165
+    kept an empty scope, and MAN-005 then blocked every later transition with no command to clear it. Only an
+    incomplete record can be retired: it moves to `retired_approvals` with who retired it and why, so no gate reads it
+    and the history stays. A complete approval is never removed."""
+    res = Result("approval-retire", inputs={"manifest": path, "action": action, "approver": approver})
+    if _is_agent(approver):
+        res.add("MAN-010", BLOCK, f"{approver!r} is an agent: only a person can retire an approval")
+        return res.finish()
+    doc = _load(path)
+    at = _now()
+    count = 0
+    # B188: an exception can be incomplete too. HOTLIST-INTO-ADMIN's token_budget exception, recorded through an older
+    # CLI, had no scope; MAN-005 blocked every transition, and `--for gate_exception` looked only at approvals.
+    for key, kind in (("approvals", "approval"), ("exceptions", "exception")):
+        keep, gone = [], []
+        for rec in doc.get(key) or []:
+            missing = [k for k in manifest.APPROVAL_FIELDS if not rec.get(k)]
+            (gone if rec.get("action") == action and missing else keep).append(rec)
+        for rec in gone:
+            missing = [k for k in manifest.APPROVAL_FIELDS if not rec.get(k)]
+            rec.update({"retired_at": at, "retired_by": approver, "retired_reason": reason, "retired_missing": missing})
+            gate = f" on {rec.get('gate')}" if rec.get("gate") else ""
+            res.add("REC-002", INFO, f"retired {action} {kind}{gate} of {rec.get('timestamp') or '?'} "
+                                     f"(missing {', '.join(missing)}): {str(rec.get('reason', ''))[:80]}")
+        if gone:
+            doc[key] = keep
+            doc.setdefault(f"retired_{key}", []).extend(gone)
+            count += len(gone)
+    if not count:
+        res.add("REC-001", BLOCK, f"no incomplete {action} approval or exception to retire: a complete record stays")
+        return res.finish()
+    return _save(path, doc, res, f"{count} incomplete {action} record(s) retired by {approver}")
+
+
 def tracker_preview(path: str) -> Result:
     """Say what a tracker write would create. The write itself waits for the matching approval."""
     res = Result("tracker-preview", inputs={"manifest": path})
@@ -684,7 +774,31 @@ def tracker_link(path: str, key: str, url: str, confirmed_by: str, title: str | 
     t.update(system=system, key=key, url=url, confirmed_by=confirmed_by, linked_at=_now())
     if title is not None:
         t["title"] = " ".join(title.split())
+    carried = inherit_subtasks_waiver(doc)
+    if carried:
+        res.add("REC-002", INFO, carried)
     return _save(path, doc, res, f"tracker {key}" + (f": {t['title'][:60]}" if t.get("title") else ""))
+
+
+def inherit_subtasks_waiver(doc: dict) -> str:
+    """I127: a task made with --inherit that links the same ticket as its source keeps the person's subtasks waiver.
+    SYNCDATA-INTO-ADMIN linked #1384 like HOTLIST-INTO-ADMIN, whose waiver says #1384 alone tracks the consolidation,
+    and was asked for the same waiver again. Another ticket gets no waiver (B105: the tracker record itself never
+    carries over)."""
+    src_id = doc.get("inherited_from")
+    t = doc.get("tracker") or {}
+    if not src_id or not t.get("key") or t.get("subtasks_waived"):
+        return ""
+    from .task import _load as load_task
+    _, src, _ = load_task(src_id)
+    st = (src or {}).get("tracker") or {}
+    waiver = st.get("subtasks_waived")
+    same = st.get("key") and manifest.tracker_identity(st.get("url") or "", st["key"], st.get("system") or "")[1] == \
+        manifest.tracker_identity(t.get("url") or "", t["key"], t.get("system") or "")[1]
+    if not waiver or not same:
+        return ""
+    t["subtasks_waived"] = {**waiver, "inherited_from": src_id}
+    return f"subtasks waiver carried from {src_id} (same ticket {t['key']}, by {waiver.get('approver')})"
 
 
 def batch_record(path: str, batch_id: str, status: str, files: list[str], containers: list[str],
@@ -909,6 +1023,69 @@ def ac_amend(path: str, ac_id: str, text: str, by: str, reason: str) -> Result:
     row.setdefault("amended", []).append({"text": row.get("text"), "by": by, "reason": reason, "at": _now()})
     row["text"] = text
     return _save(path, doc, res, f"acceptance criterion {ac_id} amended by {by}")
+
+
+def ac_remove(path: str, ac_id: str, by: str, reason: str) -> Result:
+    """I96: the person drops an acceptance criterion (PMS-INTO-ADMIN: a design change removed the rollback-image AC-7,
+    and `ac` could only add, amend or import, so the dropped criterion still needed a trace at every later gate). The
+    row moves to `requirements.retired_criteria` with who removed it and why; no gate reads it there."""
+    res = Result("ac-remove", inputs={"manifest": path, "id": ac_id})
+    if _is_agent(by) or os.environ.get("ADLC_SUBAGENT") == "1":
+        res.add("MAN-010", BLOCK, f"{by!r}: the person removes an acceptance criterion, not an agent")
+        return res.finish()
+    if not by or not reason:
+        res.add("REC-001", BLOCK, "ac remove needs --by <person> and --reason")
+        return res.finish()
+    doc = _load(path)
+    req = doc.setdefault("requirements", {})
+    acs = req.get("acceptance_criteria") or []
+    row = next((a for a in acs if isinstance(a, dict) and a.get("id") == ac_id), None)
+    if row is None:
+        res.add("REC-001", BLOCK, f"no acceptance criterion {ac_id} to remove")
+        return res.finish()
+    req["acceptance_criteria"] = [a for a in acs if a is not row]
+    req.setdefault("retired_criteria", []).append(dict(row, removed_by=by, removed_reason=reason, removed_at=_now()))
+    res.add("REC-002", INFO, f"{ac_id} removed; a testcase or matrix row that still traces it should be updated")
+    return _save(path, doc, res, f"acceptance criterion {ac_id} removed by {by}")
+
+
+AC_LINK_FIELDS = {"unit": "test_ids", "component": "component_test_ids", "system": "system_test_ids"}
+
+
+def ac_link(path: str, ac_id: str, tests: list[str], kind: str = "unit", code: list[str] | None = None) -> Result:
+    """I117: the supported way to trace an acceptance criterion to its tests and code. PMS-INTO-ADMIN hand-edited
+    task-manifest.json to close nine TRC gaps, saw MAN-023 would flag it, and reverted. Ids are kept as given and added
+    once; the traceability gate still needs a PASS result for each, so a link alone proves nothing."""
+    res = Result("ac-link", inputs={"manifest": path, "id": ac_id, "kind": kind})
+    field = AC_LINK_FIELDS.get(kind)
+    if not field:
+        res.add("REC-001", BLOCK, f"--kind {kind!r}: use unit, component or system")
+        return res.finish()
+    tests = [t.strip() for t in tests or [] if t and t.strip()]
+    code = [c.strip() for c in code or [] if c and c.strip()]
+    if not tests and not code:
+        res.add("REC-001", BLOCK, "ac link needs --test <Class#method or rig case id> and/or --code <path[:line]>")
+        return res.finish()
+    doc = _load(path)
+    acs = (doc.get("requirements") or {}).get("acceptance_criteria") or []
+    row = next((a for a in acs if isinstance(a, dict) and a.get("id") == ac_id), None)
+    if row is None:
+        res.add("REC-001", BLOCK, f"no acceptance criterion {ac_id}", remediation="adlc ac add --ac AC-N --text ...")
+        return res.finish()
+    added = []
+    for key, items in ((field, tests), ("code_refs", code)):
+        if not items:
+            continue
+        have = row.setdefault(key, [])
+        for item in items:
+            if item.lower() not in {h.lower() for h in have}:
+                have.append(item)
+                added.append(f"{key} {item}")
+    if not added:
+        res.add("REC-002", INFO, f"{ac_id}: already linked")
+        return res.finish()
+    res.add("REC-002", INFO, f"{ac_id}: " + "; ".join(added))
+    return _save(path, doc, res, f"acceptance criterion {ac_id} linked")
 
 
 def scope_set(path: str, paths: list[str], base_commit: str | None = None) -> Result:

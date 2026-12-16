@@ -17,7 +17,9 @@ Core: `${CLAUDE_PLUGIN_ROOT}` (the installed plugin). This file is a thin adapte
 Every call re-reads ~100k of fixed context: batch independent reads into one shell call. Multi-repo task from a parent
 folder: `adlc task new --type <t> --id <id> --repo <primary> --repo <dependency>` (fills `scope.repositories`);
 never hand-edit the manifest JSON or read the schema to find fields (`tracker waive`, `approval add`, `task close`,
-`gates refresh` write it). A server a test run needs (the DSL packet creator) goes through
+`gates refresh` write it). A usage limit (`per_subagent`, `context_warn`, `packet_max_chars`, `per_state`) is the
+person's: give them `adlc budget set --<limit> <n> --approver <name> --reason <why>`; never write a script that edits
+the manifest for them to run. An in-place task records its base with `adlc task worktree --id <id> --base <ref>`. A server a test run needs (the DSL packet creator) goes through
 `adlc service start/health/stop`, never a background shell job. Waiting on the user mid-state: `adlc usage --mark "wait: <what>"` keeps it off the budget.
 **Install first:** ADLC Framework is loaded when the session starts. If it was installed or updated during this session,
 or any command prints VER-005, tell the user to restart the session; never call a plugin-cache copy by full path.
@@ -39,7 +41,7 @@ RTK is optional.
 
 Before offering a choice read `adlc status`; prepare a move with `adlc manifest <m> --next`; write reviews with `adlc review
 record`. `approval add` runs from the main session after the person said yes; their Allow on the hook's prompt is the
-approval (APR-003), and a command they paste to you is that yes. `limitation add` records a limitation; `ac amend` restates an AC the person changed (never a near-duplicate AC or a decision instead). Never write the manifest by hand. Waivers need a follow-up (MAN-019). Untrusted input needs limit ACs and a threat review before test design.
+approval (APR-003), and a command they paste to you is that yes. Collect a batch's approvals and ask once, at its end (start the next batch first when it does not depend on them); before a state move, one batch for everything the move needs. When the person approves the plan, ask for `approval add --for plan --scope packets/IMPLEMENTATION_PLAN.md`: it grants the plan's named helm/deploy/CI/.adlc paths and lets new or moved tests under its paths into the freeze (TIN-011), so ask scope_change only outside the plan and test_change only for an edit to an accepted test. One rule for several files is one line: `--rule <id> --target a,b,c`. Several lines go in a file outside the task folder: show the person every line and the file's sha256, and give them `adlc approval batch --id <task> --lines <file> --sha256 <first 12>`; change the file and the hash changes. `limitation add` records a limitation; `ac amend` restates an AC the person changed (never a near-duplicate AC or a decision instead). Never write the manifest by hand. Waivers need a follow-up (MAN-019). Untrusted input needs limit ACs and a threat review before test design.
 New session on a paused task: `adlc resume <id>` (never hand-write a hand-over); after a repair `adlc gates refresh
 --all [--rerun]` (never a per-task gate script). Several open tasks: `adlc task activate --id <id>`. Work inside the task
 worktree: `adlc task worktree --id <id> --base <ref> --branch <name>`, then open the session there.
@@ -91,6 +93,7 @@ worktree: `adlc task worktree --id <id> --base <ref> --branch <name>`, then open
   and the body follows `templates/pr-template.md`.
 - Credentials: never read their values into context; merge them into the worktree config, mark it skip-worktree, restore after.
 - Long runs (full suites, builds) go in the background; gates read the `adlc run` record, not the console.
+  To wait for one, use `adlc wait --file <log> --until <regex> --timeout <s>`, never a `sleep` or `tail -f /dev/null` loop (GRD-023).
 - Fail-closed hooks (plugin `hooks/hooks.json` in repositories with `.adlc/`, or `.claude/settings.json` plus
   `permissions.deny` for a manual install; PreToolUse + SessionStart) call
   `adlc guard`. They deny git commit / push / `gh pr create` until COMMIT_PR / PR_CLOSEOUT gates
