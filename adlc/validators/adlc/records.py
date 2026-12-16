@@ -305,8 +305,50 @@ def review_findings(path: str, review: str, findings_file: str) -> Result:
             res.add("REC-001", BLOCK, "each finding needs id and status open, fixed, or accepted")
             return res.finish()
     doc = _load(path)
+    if review == "fresh_context_review":
+        changed = _diff_paths(doc)
+        if changed is not None:
+            kept = []
+            for row in rows:
+                cite = _cite(row.get("path"))
+                if cite and (cite in changed or any(item.endswith("/" + cite) or cite.endswith("/" + item) for item in changed)):
+                    kept.append(row)
+                else:
+                    res.add("REC-001", INFO, f"{row.get('id')} does not name a path in the diff; it is not recorded")
+            rows = kept
     doc.setdefault("reviews", {}).setdefault("findings", {})[review] = rows
+    if review == "fresh_context_review" and not rows:
+        return _save(path, doc, res, "no fresh-context finding named a path in the diff")
     return _save(path, doc, res, f"{len(rows)} finding(s) for {review}")
+
+
+def _cite(raw) -> str:
+    text = str(raw or "").replace("\\", "/").strip()
+    if re.search(r":\d+$", text):
+        text = text.rsplit(":", 1)[0]
+    return text.lstrip("./")
+
+
+def _diff_paths(doc: dict) -> set[str] | None:
+    """Changed paths for the task, or None when this task has no checkout to compare."""
+    from .gitio import changed_files
+    scope = doc.get("scope") or {}
+    repos = [entry for entry in scope.get("repositories") or [] if isinstance(entry, dict) and entry.get("path")]
+    if not repos:
+        return None
+    found: set[str] = set()
+    saw = False
+    for entry in repos:
+        root = str(entry.get("path") or "")
+        base = str(scope.get("base_commit") or entry.get("baseline_commit") or "")
+        if not root or not base or not Path(root).is_dir():
+            continue
+        saw = True
+        try:
+            found.update(_cite(path) for path in changed_files(root, base))
+        except (RuntimeError, OSError):
+            return None
+    return found if saw else None
 
 
 def packet_submit(path: str, state: str, agent: str, context_id: str) -> Result:
@@ -1124,6 +1166,13 @@ def status(path: str, closed: bool = False) -> Result:
     lines.append("`adlc manifest <m> --next` lists every precondition of each move")
     res.add("STS-001", INFO, "\n    ".join(lines))
     from . import brief
+    repos = (doc.get("scope") or {}).get("repositories") or []
+    repo = str(repos[0].get("path") or "") if repos and isinstance(repos[0], dict) else ""
+    if repo and (Path(repo) / ".adlc" / "module.yaml").is_file():
+        from . import drift
+        for finding in drift.run(repo).findings:
+            if finding.severity == "WARN":
+                res.add(finding.rule_id, finding.severity, finding.message, remediation=finding.remediation)
     res.add("STS-004", INFO, brief.facts(doc, path))
     handed = brief.handoff_text(path)
     if handed:

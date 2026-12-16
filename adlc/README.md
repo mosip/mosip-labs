@@ -422,6 +422,8 @@ The queue file is `.adlc-work/bug-queue.json` (or beside the tasks directory whe
 
 For a module with `api-test/`, refresh does not re-run `deterministic_validation`. A PASS checked at the current HEAD keeps its result and receives this checker version. A checkout that has moved is recorded NOT_RUN.
 
+`adlc drift --repo <module>` names `.adlc/` files written by an older ADLC. The discover draft opens with an Index, one line per section and when to read it. `adlc status` lists earlier commits for the tracker key. A fresh-context finding is kept only when its path is in the diff.
+
 A required gate that this module has no runner, command, or agent for is named in the finding: this module has no check for it (MAN-012). The move stops.
 
 ---

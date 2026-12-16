@@ -510,6 +510,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("session-start", help="SessionStart hook (prints hook JSON)")
     sub.add_parser("hook", help="platform hook: adlc hook [--claude|--cursor] [--plugin] session|shell|write (stdin JSON)")
     sub.add_parser("cursor-rule", help="print the ADLC Framework rule for a module that uses .cursor/adlc.py")
+    p = sub.add_parser("drift", help="name .adlc context files written by an older ADLC")
+    p.add_argument("--repo", required=True)
     p = sub.add_parser("discover")
     p.add_argument("--repo", required=True); p.add_argument("--module", required=True)
     p.add_argument("--out"); p.add_argument("--force", action="store_true")
@@ -948,6 +950,9 @@ def main(argv: list[str] | None = None) -> int:
                                   else str(workspace.active_manifest()[0] or ""))
             res = gates.refresh(path, a.state, a.every, a.rerun) if path and Path(path).is_file() \
                 else Result.not_run("gates-refresh", f"no task manifest: {path or 'no active task; pass --id'}")
+        elif a.cmd == "drift":
+            from . import drift
+            res = drift.run(a.repo)
         elif a.cmd == "discover":
             res = discover.run(a.repo, a.module, a.out, a.force, a.base)
         elif a.cmd == "diff-coverage":

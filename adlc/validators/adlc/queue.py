@@ -90,7 +90,7 @@ def _context_file(repo: str) -> Path | None:
     return _published_context(repo) or _draft_context(repo)
 
 
-def repo_note(repo: str, commit: str, later: bool) -> str:
+def repo_note(repo: str, commit: str, later: bool, key: str = "") -> str:
     """What a bug in this queue is allowed to read before the ticket's own files."""
     published = _published_context(repo) is not None
     draft = _draft_context(repo)
@@ -115,6 +115,12 @@ def repo_note(repo: str, commit: str, later: bool) -> str:
         lines.append(f"Repository: {repo}")
     if commit:
         lines.append(f"Noted at {commit[:12]}. Read the repository again only if HEAD has moved.")
+    if key and repo:
+        from .history import prior_lines
+        found = prior_lines(repo, key)
+        if found:
+            lines.append(f"Prior commits for {key}:")
+            lines.extend(f"- {row}" for row in found)
     return "\n".join(lines) + "\n"
 
 
@@ -124,7 +130,7 @@ def _write_note(task_id: str, repo: str, commit: str, later: bool) -> None:
         return
     dest = _path.parent / "packets" / "REPO.md"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(repo_note(repo, commit, later), encoding="utf-8")
+    dest.write_text(repo_note(repo, commit, later, task_id), encoding="utf-8")
 
 
 def reuse_line(doc: dict) -> tuple[str, str]:

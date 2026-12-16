@@ -93,6 +93,11 @@ def facts(doc: dict, manifest_path: str = "") -> str:
                  for a in doc.get("approvals") or []
                  if isinstance(a, dict) and a.get("approver") and not a.get("consumed_by")]
     lines.append("approvals: " + ("; ".join(approvals) or "none"))
+    key = str((doc.get("tracker") or {}).get("key") or "")
+    if repo and key:
+        from .history import prior_lines
+        rows = prior_lines(repo, key)
+        lines.append("prior commits: " + ("; ".join(rows) or "none"))
     if manifest_path:
         note = Path(manifest_path).resolve().parent / "packets" / "REPO.md"
         try:
