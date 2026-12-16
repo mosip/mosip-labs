@@ -38,7 +38,7 @@ Stop with BLOCKED on the first that fails: without independence this review is a
 
 ## Produces
 
-- independent findings, same format as review 1: severity, file:line, evidence, recommendation
+- independent findings, same format as review 1: severity, file:line, evidence, recommendation. The file is a path in `git diff <base>...HEAD`. A finding that does not name one is not recorded.
 - an explicit list of what was not examined
 - the result the orchestrator records with `adlc review record --review fresh_context_review --result <PASS|FINDINGS> --reviewer <context_id>`
 
@@ -77,7 +77,7 @@ Stop with BLOCKED on the first that fails: without independence this review is a
 ## Done when
 
 - `adlc test-integrity ...` PASS on HEAD (and `adlc expected-diff ...` for TestRig changes, or each EXP finding approved)
-- findings reported with file:line and the not-examined list is explicit
+- findings reported with a path that is in the diff, and the not-examined list is explicit
 - `adlc review record --review fresh_context_review ...` recorded by the orchestrator with a `context_id` different from review 1
 
 ## Example (PILOT-001 and KM-COV-001)

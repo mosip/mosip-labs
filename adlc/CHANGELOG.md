@@ -16,6 +16,10 @@ MINOR. A PASS records the ADLC that checked it. A required gate with no check in
 - `adlc gates refresh` writes `checker_version` on each gate it records. At COMMIT_PR, a PASS on a bound or tree gate that was checked by an older minor version, or that has no version, does not count (MAN-020). `adlc gates refresh` runs it again. A later patch of the same minor version does not. `entry_hash` does not cover the version, so an older ADLC still accepts the record. The version is sealed separately; a seal that does not match is ignored at COMMIT_PR and is not a tampered gate (MAN-021). A copy that cannot read its own version does not accept the pass.
 - For a module with `api-test/`, refresh cannot re-run `deterministic_validation`. A PASS whose commit is still HEAD keeps its result and gets the current checker version. A moved checkout is recorded NOT_RUN.
 - A required gate that this module cannot run, and that no command or agent produces, is reported as having no check here (MAN-012). The move stops.
+- `adlc drift --repo <module>` names `.adlc/` context files written by an older ADLC, or before a version was recorded (DRF-001). `adlc discover` stamps `adlc_version` on `module.yaml`. `adlc status` reports the same warning when that file is present.
+- The discover draft starts with an Index. Each line says when to open that section.
+- `adlc status` and `packets/REPO.md` list earlier commits whose message names the tracker key.
+- A fresh-context finding is recorded only when its path is in the task diff. One that does not name such a path is left out (REC-001).
 
 ## 1.3.0
 
