@@ -17,7 +17,7 @@ commit/push, so a chat cannot pass for a done SDLC. [Why ADLC Framework on Curso
 
 | | |
 |---|---|
-| Version | `1.4.0` (see `VERSION`) |
+| Version | `1.5.0` (see `VERSION`) |
 | Design | `../AI_Engineering_Agent_Full_SDLC_Implementation_Blueprint_v2.1.html` (authoritative) and `../AI_Engineering_Agent_Full_SDLC_Updated_Plan_v1.3.html` |
 | Lineage | Copied from the SDET Architect Assistant 0.2.0. Its proven workflow is the `test-automation` task type and the `agents/qa/` specialty |
 | Pilots | **PILOT-001** (test automation): [mosip/pre-registration#1088](https://github.com/mosip/pre-registration/pull/1088) · **PILOT-002** (bug fix MOSIP-38854): [mosip/pre-registration#1089](https://github.com/mosip/pre-registration/pull/1089) |
@@ -264,6 +264,7 @@ fails to run (e.g. PyYAML missing), shell and write actions ask the user instead
 - [How you start it (Cursor, Claude or terminal)](#how-you-start-it-cursor-claude-or-terminal)
 - [1.3.0: handoff, a bug list, and an optional screen](#130-handoff-a-bug-list-and-an-optional-screen)
 - [1.4.0: which ADLC checked a gate](#140-which-adlc-checked-a-gate)
+- [1.5.0: context written by an older ADLC](#150-context-written-by-an-older-adlc)
 1. [What it is (and is not)](#1-what-it-is-and-is-not)
 2. [Architecture](#2-architecture)
 3. [The workflow](#3-the-workflow)
@@ -422,9 +423,13 @@ The queue file is `.adlc-work/bug-queue.json` (or beside the tasks directory whe
 
 For a module with `api-test/`, refresh does not re-run `deterministic_validation`. A PASS checked at the current HEAD keeps its result and receives this checker version. A checkout that has moved is recorded NOT_RUN.
 
-`adlc drift --repo <module>` names `.adlc/` files written by an older ADLC. The discover draft opens with an Index, one line per section and when to read it. `adlc status` lists earlier commits for the tracker key. A fresh-context finding is kept only when its path is in the diff.
-
 A required gate that this module has no runner, command, or agent for is named in the finding: this module has no check for it (MAN-012). The move stops.
+
+## 1.5.0: context written by an older ADLC
+
+`adlc drift --repo <module>` names `.adlc/` files written by an older ADLC, or before a version was recorded (DRF-001). `adlc discover` stamps `adlc_version` on `module.yaml`. `adlc status` reports the same warning.
+
+The discover draft opens with an Index. Each line says when to open that section. `adlc status` and `packets/REPO.md` list earlier commits whose message names the tracker key. A fresh-context finding is kept only when its path is in the diff.
 
 ---
 
