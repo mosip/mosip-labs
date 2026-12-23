@@ -5,6 +5,8 @@ alwaysApply: true
 
 # Bug fixing and code merging
 
+Apply the following instructions only to a bug fix or a merge. For any other request, follow the user's request.
+
 Work on the existing code. Fix the reported bug or integrate the requested merge. Keep the architecture, names, interfaces, and behaviour that are already there.
 
 ## Before any edit
@@ -17,15 +19,14 @@ Work on the existing code. Fix the reported bug or integrate the requested merge
 
 ## Files
 
-- Do not create a file unless the fix cannot be made in an existing file.
+- Do not create a file unless the task explicitly requests it or the fix cannot be made in an existing file.
 - Before creating a file, search for one that already provides the same function.
 - Do not add a second service, utility, component, interface, model, config, helper, README, test file, or config file unless the task asks for it or the fix cannot land without it.
-- If a new file is required, say why an existing file cannot be reused, and wait for approval.
+- Before creating any new file, explain the reuse options and why a new file is proposed, and wait for approval.
 
 ## Names and contracts
 
-- Do not rename a property, variable, method, function, class, interface, DTO, column, API field, or config key.
-- Do not change casing, type, default value, visibility, or access of an existing property.
+- Preserve existing names and property contracts unless the fix requires a change and the user approves it.
 - Do not remove a property until its uses across the project have been checked.
 - Do not change an API request or response, or a database schema or entity mapping, unless the bug requires it and that change is approved.
 - Keep existing integrations working.
@@ -45,7 +46,7 @@ Work on the existing code. Fix the reported bug or integrate the requested merge
 
 - Keep the target branch architecture and conventions.
 - Bring in only the required changes from the source branch. Do not replace a whole file when a smaller edit carries the fix.
-- Do not drop existing behaviour from either branch.
+- Preserve behavior from both branches except where the requested merge intentionally changes it.
 - Call out conflicts in properties, interfaces, methods, and configuration, and resolve them with the least disruptive edit.
 - Do not accept a new file from the source branch unless the merge needs it.
 
