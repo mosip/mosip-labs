@@ -211,6 +211,11 @@ def handle_plugin(mode: str, payload: dict) -> dict:
             text += " " + PLUGIN_RAILS.format(tasks=workspace.tasks_root(cwd))
             now = version.current()
             text += f" ADLC Framework {now}."
+            stale = version.stale_install()           # I119: say so at the start, not on the first command
+            version.register()
+            version.rules_changed(str(payload.get("session_id") or ""))   # I131: this session's view of the rules
+            if stale:
+                text += " " + stale + "."
             manifest, why = workspace.active_manifest(cwd=cwd)
             if manifest:
                 text += f" Active task: {manifest} (chosen by {why}; switch with `adlc task activate --id <id>`)."
@@ -230,10 +235,31 @@ def handle_plugin(mode: str, payload: dict) -> dict:
                              "change affects the task.")
             else:
                 text += " ADLC Framework enabled but not loaded in this session: no active task."
+            note = session.mid_change_note(cwd)                       # I161
+            if note:
+                text += " " + note
         return {"additional_context": text.strip()}
     if not active:
         return {"permission": "allow"}
     return handle(mode, payload, cwd=cwd)
+
+
+def _after_commit(manifest_path: str, command: str) -> str:
+    """After `git commit` in COMMIT_PR, dco and branch_scope read the new commit at once: leaving COMMIT_PR needs them at
+    its HEAD, and nothing else has to be re-checked. Never fails the hook; the transition still checks."""
+    from .guard import classify_shell
+    if classify_shell(command) != "commit":
+        return ""
+    try:
+        doc = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+        if doc.get("current_state") != "COMMIT_PR":
+            return ""
+        from . import gates
+        res = gates.refresh(manifest_path, "COMMIT_PR")
+    except Exception as e:
+        return f"ADLC Framework: dco and branch_scope were not refreshed after the commit ({type(e).__name__}: {e})."
+    rows = [f.message for f in res.findings if f.rule_id in ("GAT-001", "GAT-002", "GAT-005", "GAT-006")]
+    return f"ADLC Framework checked the new commit: {'; '.join(rows)}." if rows else ""
 
 
 def handle(mode: str, payload: dict, cwd: str | None = None) -> dict:
@@ -265,16 +291,20 @@ def handle(mode: str, payload: dict, cwd: str | None = None) -> dict:
         if not manifest:
             return {"permission": "allow"}
         from .guard import post_shell
+        changed = version.RULES_CHANGED if version.rules_changed(str(payload.get("session_id") or "")) else ""
         res = post_shell(manifest, _cwd_from(payload))
+        pushed = _after_commit(manifest, _command_from(payload))
+        if pushed:
+            changed = (pushed + " " + changed).strip()
         blocking = [f for f in res.findings if f.severity == BLOCK and not f.approved_by]
         if not blocking and res.status != "NOT_RUN":
-            return {"permission": "allow"}
+            return {"additional_context": changed} if changed else {"permission": "allow"}
         msg = "ADLC Framework guard: " + "; ".join(f"{f.rule_id}: {f.message}" for f in blocking)
-        return {"additional_context": msg, "user_message": msg}
+        return {"additional_context": (msg + " " + changed).strip(), "user_message": msg}
     if mode == "precompact":
         if manifest:
             from . import handover
-            handover.run(manifest)
+            handover.run(manifest, quick=True)                   # B220: within the hook's time limit
             brief = session.task_brief(Path(manifest))
         else:
             brief = ""

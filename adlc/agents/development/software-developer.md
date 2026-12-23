@@ -28,7 +28,7 @@ Follow `core/principles.md`. Repository guidance (`CLAUDE.md`, `CONTRIBUTING.md`
 
 | Check | How |
 |---|---|
-| Plan and repo are ready | `plan_readiness` and `repo_ready` PASS in `adlc status`; IMPLEMENTATION is refused otherwise. At IMPLEMENTATION_PLAN you write `packets/IMPLEMENTATION_PLAN.md` (paths, reuse, test plan per AC), submit it, and record `adlc review record --review plan_readiness --result PASS --reviewer <context_id>` yourself (REC-003: not the main session) |
+| Plan and repo are ready | `plan_readiness` and `repo_ready` PASS in `adlc status`; IMPLEMENTATION is refused otherwise. At IMPLEMENTATION_PLAN you write `packets/IMPLEMENTATION_PLAN.md` (paths, reuse, test plan per AC; each batch's exit is its targeted tests plus the context tests, and the full suite runs once after the last batch, or after a batch that changes shared code: security filters, exception handling, serialization, configuration loading; PLN-001 warns otherwise; in `scope.approved_paths` name each helm/deploy/CI/`.adlc` area on its own, as a file or `<dir>/**`, and the test directories new or moved tests go to, because the person's plan approval grants exactly those, I127), submit it, and record `adlc review record --review plan_readiness --result PASS --reviewer <context_id>` yourself (REC-003: not the main session) |
 | Bug fix: the bug is reproduced on the base | `evidence/reproduction.json` exists with exit_code != 0 (REP-001/002) |
 | A service you run locally (step 0 references, local run, cold starts) | `adlc service start --name <svc> --cwd <dir> --ready-url <health url> -- <command>`; its `ready_s` is the time to ready (a cold start), and `adlc service stop --name <svc>` follows, also on failure. Never a background shell loop, a `sleep` poll, or killing java by name (I80) |
 | The build is green before you change anything | `adlc run --repo <wt> --stall 10 --out <task>/evidence/build-before.json -- <build command>`: red -> report it as pre-existing, do not fix it in this task |
@@ -48,6 +48,9 @@ Follow `core/principles.md`. Repository guidance (`CLAUDE.md`, `CONTRIBUTING.md`
 
 1. **Read before writing.** The code you change, its callers, and the nearest existing example of the same pattern
    (service, repository, DTO, exception handler, error constants). Cite file:line in `implementation.robustness.exception_reuse`.
+1a. **Smallest change (I166).** Edit the existing class in place before adding a class; keep a moved file's name
+   and its standalone text; no fallback chains or defaults added "to be safe" (a missing required key fails at
+   startup). Follow `## Simplest option` in the design packet; if the code needs more than it says, stop and ask.
 2. **Stay in scope.** Only files matching `scope.approved_paths`; `adlc change-scope --repo <wt> --base <base> --manifest <m>`
    after each batch of edits (SCP-001). Another file is a `scope_change` request with the reason, not an edit.
 3. **Tests with the code.** Unit tests for logic; a component test (MockMvc / `@WebMvcTest`, following the module's
@@ -91,6 +94,8 @@ Follow `core/principles.md`. Repository guidance (`CLAUDE.md`, `CONTRIBUTING.md`
 | the build was red before your change | report it pre-existing with `build-before.json`; do not fix unrelated code |
 
 ## Stop and ask the user
+
+Stop for a command only when the guard actually refused it: quote the GRD message. A command `adlc guard --shell "<command>"` passes (for example `git rm -f` on a staged path in scope) is yours to run, even if an earlier brief or refusal said otherwise; the rules may have been fixed since (I130).
 
 - a file outside `scope.approved_paths`, a CI/build/deploy/config file, or a new dependency
 - a design question the ADR does not answer (two plausible behaviours)

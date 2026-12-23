@@ -21,6 +21,8 @@ a stack that does not build or start fails before any suite runs, and triage is 
   REG-007  code task QUALITY_GATE -> COMMIT_PR: no passing evidence/full-regression*.json (`adlc regression --out`),
            or one without report hashes / commit, comparing a report with itself, or run at another commit
   REG-008  no passing full-regression record whose candidate report is inside a declared system-test suite
+  PLN-001  (WARN) leaving IMPLEMENTATION_PLAN: two or more batches before the last make a full test-suite run their
+           exit; targeted runs per batch, the full suite once at the end (I120)
   PKT-004  code task leaving a specialist state: packets/<STATE>.md does not name an ADLC Framework specialist (agent, context_id)
   RLB-001  AUTHORIZED_DEPLOYMENT: rollback_plan_ref is missing, outside the task, or does not name the environment, the steps, and the previous image or version
   PDT-001  leaving POST_DEPLOYMENT_VALIDATION: evidence/post-deploy.json is missing or not a passing adlc run record
@@ -34,11 +36,11 @@ import json
 import re
 from pathlib import Path
 
-from . import systest
+from . import javalevel, port, proportion, review_round, systest, upgrade
 from .result import BLOCK, INFO, WARN, Result
 from .usage import DUMP_RX, load_budget
 
-DEPSEC_TYPES = {"feature", "dependency-upgrade", "service-consolidation"}   # a merge changes the poms (B162)
+DEPSEC_TYPES = {"feature", "dependency-upgrade", "dependency-upgrade-fast", "service-consolidation"}   # a merge changes the poms (B162)
 # states whose specialist writes packets/<STATE>.md on the way out (code task types)
 SPECIALIST_STATES = ("REQUIREMENT_ANALYSIS", "ACCEPTANCE_REVIEW", "IMPACT_ANALYSIS", "TESTCASE_DESIGN", "TESTCASE_REVIEW")
 APPROVAL_FIELDS = ("approver", "reason", "scope", "timestamp")
@@ -151,7 +153,8 @@ def _require_depsec(manifest_path: str, doc: dict, res: Result) -> None:
         return
     if rec.get("exit_code") not in (0, "0"):
         res.add("DEPSEC-002", BLOCK, "dependency-security.json exit_code is not 0 (scanner must pass, or record an exception)",
-                path=str(path))
+                path=str(path), remediation="a new finding this version brings: use a fixed version, or "
+                + upgrade.WIDEN_FIX if upgrade.is_fast(doc) else "")
 
 
 def _require_rollback(manifest_path: str, doc: dict, res: Result) -> None:
@@ -255,6 +258,11 @@ def _require_system_tests(manifest_path: str, doc: dict, res: Result, to_triage:
                 remediation="adlc run --repo <module>/<ui suite> --out <task>/evidence/system-tests-ui.json -- <UI suite>")
 
 
+def _require_branch_env(manifest_path: str, res: Result) -> None:
+    from . import branch_env
+    res.findings.extend(f for f in branch_env.run(manifest_path).findings if f.severity == BLOCK and not f.approved_by)
+
+
 def _records(folder: Path, pattern: str) -> list[dict]:
     out = []
     for p in sorted(folder.glob(pattern)):
@@ -266,7 +274,9 @@ def _records(folder: Path, pattern: str) -> list[dict]:
 
 
 def _require_full_regression(manifest_path: str, doc: dict, res: Result) -> None:
-    if (doc.get("task_type") or "") not in systest.CODE_TYPES or _has_exception(doc, "full_regression"):
+    if (doc.get("task_type") or "") not in systest.CODE_TYPES and not upgrade.is_fast(doc):
+        return
+    if _has_exception(doc, "full_regression"):
         return
     folder = Path(manifest_path).resolve().parent / "evidence"
     records = [r for r in _records(folder, "full-regression*.json")
@@ -351,10 +361,30 @@ def _open_questions(manifest_path: str, doc: dict, res: Result) -> None:
                 path=str(path), remediation="adlc decision add --key <question> --value <answer> --by <person>")
 
 
+def _baseline_bases(doc: dict) -> list[str]:
+    scope = doc.get("scope") or {}
+    bases = [scope["base_commit"]] if scope.get("base_commit") else []
+    for entry in scope.get("repositories") or []:
+        for key in ("baseline_commit", "base_commit"):
+            if isinstance(entry, dict) and entry.get(key):
+                bases.append(entry[key])
+    return bases
+
+
 def _baseline_unit(manifest_path: str, doc: dict, res: Result) -> None:
     path = Path(manifest_path).resolve().parent / "evidence" / "baseline-unit.json"
     if not path.is_file():
-        res.add("BLN-001", BLOCK, "refactor needs evidence/baseline-unit.json recorded on the base commit",
+        repos = [e.get("path") for e in (doc.get("scope") or {}).get("repositories") or []
+                 if isinstance(e, dict) and e.get("path")]
+        bases = _baseline_bases(doc)
+        from . import baseline
+        hit = baseline.reuse(manifest_path, bases, repos[0]) if bases and repos else None
+        if hit:
+            res.add("BLN-002", INFO, f"baseline taken from {hit[0].parent.parent.name}/{hit[0].name}, a passing full "
+                                     f"unit run of {hit[1]} as the base commit; not re-run (I155)", path=str(path))
+    if not path.is_file():
+        res.add("BLN-001", BLOCK, "refactor needs evidence/baseline-unit.json recorded on the base commit "
+                "(no earlier passing full unit run in this workspace tested the same files; I155)",
                 remediation="adlc run --role baseline --kind unit --out <task>/evidence/baseline-unit.json -- <unit tests>")
         return
     try:
@@ -376,33 +406,54 @@ def _baseline_unit(manifest_path: str, doc: dict, res: Result) -> None:
         if cases is not None and not cases.get("total"):
             res.add("BLN-001", BLOCK, "baseline-unit.json ran 0 tests (B159)",
                     remediation="re-run the baseline so the log shows `Tests run: N`")
-    bases = []
-    scope = doc.get("scope") or {}
-    if scope.get("base_commit"):
-        bases.append(scope["base_commit"])
-    for entry in scope.get("repositories") or []:
-        for key in ("baseline_commit", "base_commit"):
-            if entry.get(key):
-                bases.append(entry[key])
+    bases = _baseline_bases(doc)
     commit = rec.get("commit") or ""
-    if bases and commit and commit not in bases:
+    # B212: a short base hash (8226a8eb8c) names the same commit as the record's full id
+    if bases and commit and not any(commit.lower().startswith(b.lower()) or b.lower().startswith(commit.lower())
+                                    for b in bases if len(b) >= 7):
         res.add("BLN-001", BLOCK, f"baseline-unit.json commit {commit[:12]} is not the base commit")
 
 
 def enforce(manifest_path: str, to_state: str, doc: dict, res: Result) -> None:
     src = doc.get("current_state")
+    if port.is_port(doc):
+        port.check_move(manifest_path, doc, to_state, res)                                     # I176
     if src == "IMPACT_ANALYSIS":
         _open_questions(manifest_path, doc, res)
+        proportion.check_impact(packet_path(manifest_path, "IMPACT_ANALYSIS"), doc, res)      # I166
     if to_state == "IMPLEMENTATION" and (doc.get("task_type") or "") in systest.BEHAVIOUR_PRESERVING:
         _baseline_unit(manifest_path, doc, res)
     if src == "DESIGN":
         _require_packet(manifest_path, "DESIGN", doc, res, why="leaving DESIGN")
+        proportion.check_design(packet_path(manifest_path, "DESIGN"), doc, res)                # I166
+    if src == "IMPLEMENTATION_PLAN":
+        _plan_test_cadence(manifest_path, res)
+        if (doc.get("task_type") or "") == review_round.TASK_TYPE:
+            review_round.check_start(doc, res)
     if src in SPECIALIST_STATES:
         _require_specialist_packet(manifest_path, src, doc, res)
-    if src == "SYSTEM_TEST_EXECUTION":
+    javalevel.enforce(manifest_path, src, to_state, doc, res)
+    fast = upgrade.is_fast(doc)
+    if fast:
+        upgrade.enforce(src, to_state, doc, res)
+        if src == "IMPLEMENTATION_PLAN":
+            _require_packet(manifest_path, "IMPLEMENTATION_PLAN", doc, res, why="leaving IMPLEMENTATION_PLAN")
+    # I174: a fast upgrade that cannot change what ships has nothing for the system suite to test
+    smoke = upgrade.smoke_needed(doc) if fast and (src == "SYSTEM_TEST_EXECUTION" or to_state == "COMMIT_PR") else not fast
+    if src == "SYSTEM_TEST_EXECUTION" and smoke:
         _require_system_tests(manifest_path, doc, res, to_triage=to_state == "FAILURE_TRIAGE")
-    if src == "QUALITY_GATE" and to_state == "COMMIT_PR":
+    if src == "QUALITY_GATE" and to_state == "COMMIT_PR" and smoke:
+        if fast:                        # the change may have become a runtime one after SYSTEM_TEST_EXECUTION
+            _require_system_tests(manifest_path, doc, res)
+            _require_branch_env(manifest_path, res)
         _require_full_regression(manifest_path, doc, res)
+    if src == "QUALITY_GATE" and to_state == "COMMIT_PR":
+        if port.needs_system_tests(doc):
+            _require_system_tests(manifest_path, doc, res)
+        if (doc.get("task_type") or "") == review_round.TASK_TYPE:
+            review_round.check_done(doc, res)
+            if review_round.needs_system_tests(doc):
+                _require_system_tests(manifest_path, doc, res)
     task_type = doc.get("task_type") or ""
     if to_state == "IMPLEMENTATION_PLAN" and task_type == "bug-fix":
         _require_reproduction(manifest_path, res)
@@ -427,6 +478,46 @@ def enforce(manifest_path: str, to_state: str, doc: dict, res: Result) -> None:
             res.add("PKT-003", BLOCK, "SYSTEM_TEST_EXECUTION needs reviews.reviewers for both reviews (different context ids)")
         elif a.lower() == b.lower():
             res.add("PKT-003", BLOCK, "fresh-context reviewer context_id matches review 1 (MAN-011 / new chat)")
+
+
+FULL_RUN = re.compile(r"(?i)\bfull[- ](?:test[- ])?suite\b|\bwhole (?:test )?suite\b|\bfull[- ]regression\b"
+                      r"|\bfull-[A-Za-z0-9]+\.json\b|\ball (?:unit )?tests\b")
+BATCH_HEAD = re.compile(r"(?m)^(#{2,6}) +(.*)$")
+
+
+def plan_batches(text: str) -> list[tuple[str, bool]]:
+    """(heading, names a full-suite run) per batch section of an implementation plan: a `### A.` / `### 3)` heading
+    (level 3 or deeper), or any heading that starts with "Batch"."""
+    heads = list(BATCH_HEAD.finditer(text))
+    out = []
+    for i, m in enumerate(heads):
+        level, title = len(m.group(1)), m.group(2).strip()
+        is_batch = title.lower().startswith("batch") or (level >= 3 and re.match(r"[A-Z0-9]{1,2}[.):]\s", title))
+        if not is_batch:
+            continue
+        body = text[m.end():heads[i + 1].start() if i + 1 < len(heads) else len(text)]
+        out.append((title, bool(FULL_RUN.search(body))))
+    return out
+
+
+def _plan_test_cadence(manifest_path: str, res: Result) -> None:
+    """I120: HOTLIST-INTO-ADMIN's plan made "full suite, 0 new failures" every batch's exit, so each batch ran the
+    whole suite (8-18 min, plus re-runs). quality-gates.yaml: targeted runs while iterating, full_regression once
+    before commit. A warning, not a block: a batch that changes shared code may need its own full run."""
+    plan = Path(manifest_path).parent / "packets" / "IMPLEMENTATION_PLAN.md"
+    try:
+        batches = plan_batches(plan.read_text(encoding="utf-8"))
+    except OSError:
+        return
+    early = [title for title, full in batches[:-1] if full]
+    if len(batches) >= 3 and len(early) >= 2:
+        names = ", ".join(t.split(" ", 1)[0].rstrip(".):") for t in early)
+        res.add("PLN-001", WARN, f"the plan runs the full test suite in {len(early)} of {len(batches)} batches before "
+                                 f"the last ({names}); each full run is minutes the person waits",
+                path="packets/IMPLEMENTATION_PLAN.md",
+                remediation="per batch, the targeted tests and context tests; the full suite once after the last "
+                            "batch (unit_tests / full_regression read it), and after a batch that changes shared code "
+                            "(security filters, exception handling, serialization, configuration loading) only")
 
 
 def _keep_round(dest: Path, new_text: str) -> str:
@@ -464,16 +555,14 @@ def build_fresh(manifest_path: str) -> Result:
     if not rows:
         lines.append("- (no implementation_review findings recorded)")
     lines += ["", "Diff stat:"]
-    for entry in (doc.get("scope") or {}).get("repositories") or []:
-        path = entry.get("path") or ""
-        base = (doc.get("scope") or {}).get("base_commit") or entry.get("baseline_commit") or ""
-        if not path or not base:
-            continue
-        try:
-            from .gitio import git
-            lines.append(git(path, "diff", "--stat", base).strip() or "(empty)")
-        except (RuntimeError, OSError) as e:
-            lines.append(str(e))
+    repos = [(entry.get("path") or "", (doc.get("scope") or {}).get("base_commit") or entry.get("baseline_commit") or "")
+             for entry in (doc.get("scope") or {}).get("repositories") or []]
+    repos = [(path, base) for path, base in repos if path and base]
+    # B184: a 1000-file merge gave a 116k-char --stat, over packet_max_chars, so PKT-001 blocked the packet this
+    # command writes. Each repository's stat gets an equal share of half the cap; past it, a per-folder summary.
+    room = max(2000, load_budget(doc).get("packet_max_chars", 20000) // 2 // max(1, len(repos)))
+    for path, base in repos:
+        lines.append(_diff_stat(path, base, room))
     dest = packet_path(manifest_path, "FRESH_CONTEXT_REVIEW")
     dest.parent.mkdir(parents=True, exist_ok=True)
     text = "\n".join(lines) + "\n"
@@ -482,6 +571,29 @@ def build_fresh(manifest_path: str) -> Result:
     res.add("PKT-008", INFO, f"wrote {dest.name} without resolution prose"
             + (f"; the previous round is kept as {kept}" if kept else ""))
     return res.finish()
+
+
+def _diff_stat(path: str, base: str, room: int) -> str:
+    """`git diff --stat` when it fits in `room` chars; else the totals and the changed-file share per folder."""
+    from .gitio import git
+    try:
+        full = git(path, "diff", "--stat", base).strip() or "(empty)"
+        if len(full) <= room:
+            return full
+        total = git(path, "diff", "--shortstat", base).strip()
+        folders = git(path, "diff", "--dirstat=files,1,cumulative", base).rstrip().splitlines()
+    except (RuntimeError, OSError) as e:
+        return str(e)
+    out = [f"(full --stat is {len(full)} chars, over {room}; summarised per folder: share of changed files)", total]
+    used = sum(len(x) + 1 for x in out) + 120
+    for i, row in enumerate(folders):
+        if used + len(row) + 1 > room:
+            out.append(f"... {len(folders) - i} more folders")
+            break
+        out.append(row)
+        used += len(row) + 1
+    out.append(f"Full list: git -C <repo> diff --stat {base}")
+    return "\n".join(out)
 
 
 def prefetch(manifest_path: str, urls: list[str]) -> Result:

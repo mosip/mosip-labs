@@ -29,12 +29,17 @@ needs no guess of the total run time. The record says `stopped` and why.
   EVD-007  a report path could not be copied                                     WARN
   EVD-008  `-f` pom is missing, or reports were also collected from its directory INFO/WARN
   EVD-009  a rerun would use a different JDK, so the passing record was kept      BLOCK
-  EVD-019  still valid: only inert files (docs, task notes) changed since the run  INFO
+  EVD-019  still valid: only inert files (docs, task notes) changed since the run, or (I140) for a Maven build, unit
+           or component run only files outside the module folder it builds (any pom.xml and .mvn/ stay inputs)  INFO
   EVD-020  pre-flight: a system run that the system_tests gate would refuse       BLOCK (before the stack starts)
   EVD-021  a test run that ignores test failures or skips tests                   WARN when recorded, BLOCK in the
            unit_tests / component_tests gate (B112)
   EVD-022  a unit run that exits 0 with no tests in its log or reports (B159)           BLOCK
   EVD-023  the unit_tests record ran fewer tests than baseline-unit.json (B168)          BLOCK in the gate
+  EVD-025  a run declared a tracked file it switches and restores (--switched, B186)  INFO when recorded; BLOCK
+           when the file is not back at its staged content as of the run's start (or is product source) when the
+           record is checked
+  EVD-026  still valid: the files are the ones the run tested (same git tree), only the commit is new (B215)  INFO
 Inert files: `*.md`, `*.adoc`, `docs/**`, LICENSE, NOTICE, `.adlc-work/**`, plus `evidence.inert` in module.yaml. A record
 made before 0.12.0 has no `dirty_paths`, so for it any change is stale, as before.
 """
@@ -51,7 +56,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import clip
-from .gitio import changed_files, dirty_paths, head, path_ignored, worktree_digest
+from .gitio import changed_files, dirty_paths, head, path_ignored, worktree_digest, worktree_tree
 from .result import BLOCK, INFO, WARN, Result
 
 REQUIRED = ("command", "exit_code", "started_at", "commit", "worktree_digest", "log")
@@ -443,7 +448,15 @@ def _isolate_maven(command: list[str], out: str) -> tuple[list[str], str]:
         return command, "mvn install without -Dmaven.repo.local writes ~/.m2; pass -Dmaven.repo.local=<task>/m2"
     local = folder.parent / "m2"
     local.mkdir(parents=True, exist_ok=True)
-    return [command[0], f"-Dmaven.repo.local={local}", *command[1:]], f"mvn install uses {local}"
+    added = [f"-Dmaven.repo.local={local}"]
+    note = f"mvn install uses {local}"
+    # B172: an empty task cache re-downloads every dependency (30+ min, 600+ MB). Maven 3.9's
+    # read-only tail reads what ~/.m2 already holds; installs still land only in the task cache.
+    shared = Path.home() / ".m2" / "repository"
+    if shared.is_dir() and not any(str(c).startswith("-Dmaven.repo.local.tail") for c in command):
+        added.append(f"-Dmaven.repo.local.tail={shared}")
+        note += f", reading {shared} first (needs Maven 3.9+)"
+    return [command[0], *added, *command[1:]], note
 
 
 IGNORES_TESTS = re.compile(
@@ -531,19 +544,129 @@ def _inert_patterns(repo: str) -> list[str]:
     return INERT + ([extra] if isinstance(extra, str) else list(extra))
 
 
-def _only_inert_changes(rec: dict, repo: str) -> list[str]:
-    """Paths that changed since the run, when every one is inert (docs, task notes); [] when any input changed or the
-    record cannot tell (no `dirty_paths`: then the tested uncommitted state is unknown, so it stays stale)."""
+# I140: a Maven build, unit or component run reads the module tree it builds (`-f admin/pom.xml` -> admin/), so a file
+# outside it (a rig YAML under api-test/, a seed script, a chart) cannot change its result. Any pom.xml and the
+# Maven wrapper stay inputs wherever they are: a parent POM may sit above the module.
+MODULE_KINDS = ("build", "unit", "component")
+BUILD_FILES = ["pom.xml", "**/pom.xml", ".mvn/**", "mvnw", "mvnw.cmd"]
+
+
+def _argv(rec: dict) -> list[str]:
+    argv = rec.get("argv")
+    if isinstance(argv, list):
+        return [str(a) for a in argv]
+    return str(rec.get("command") or "").split()
+
+
+def input_root(rec: dict, repo: str) -> str:
+    """Repo-relative folder a Maven build/unit/component run builds; "" when the run reads the whole repository (or
+    its kind or tool is not one whose inputs are known)."""
+    if rec.get("kind") not in MODULE_KINDS:
+        return ""
+    argv = _argv(rec)
+    if not argv or not Path(argv[0]).name.lower().startswith(("mvn", "mvnw")):
+        return ""
+    from .gitio import top
+    try:
+        root = Path(top(repo)).resolve()
+    except RuntimeError:
+        return ""
+    base = Path(rec.get("cwd") or repo)
+    pom = ""
+    for i, a in enumerate(argv):
+        if a in ("-f", "--file") and i + 1 < len(argv):
+            pom = argv[i + 1]
+        elif a.startswith("--file="):
+            pom = a.split("=", 1)[1]
+    folder = base
+    if pom:
+        p = Path(pom) if Path(pom).is_absolute() else base / pom
+        folder = p if p.is_dir() or not p.suffix else p.parent
+    try:
+        rel = folder.resolve().relative_to(root).as_posix()
+    except (ValueError, OSError):
+        return ""
+    return "" if rel in ("", ".") else rel
+
+
+def scope_changes(rec: dict, repo: str) -> tuple[list[str], str, list[str]]:
+    """(paths changed since the run, why they leave it valid, []) when none can change its result; ([], "", hits)
+    otherwise, with `hits` the changed inputs (empty when the record cannot tell: without `dirty_paths` the tested
+    uncommitted state is unknown, so it stays stale)."""
     if "dirty_paths" not in rec or not rec.get("commit"):
-        return []
+        return [], "", []
     try:
         paths = set(changed_files(repo, rec["commit"])) | set(rec.get("dirty_paths") or [])
     except RuntimeError:
-        return []
-    pats = _inert_patterns(repo)
-    if not paths or not all(path_ignored(p, pats) for p in paths):
-        return []
-    return sorted(paths)
+        return [], "", []
+    if not paths:
+        return [], "", []
+    inert, root = _inert_patterns(repo), input_root(rec, repo)
+    outside, hits = [], []
+    for p in sorted(paths):
+        if path_ignored(p, inert):
+            continue
+        if root and not (p == root or p.startswith(root + "/")) and not path_ignored(p, BUILD_FILES):
+            outside.append(p)
+            continue
+        hits.append(p)
+    if hits:
+        return [], "", hits
+    why = (f"only files outside {root}/, which this run builds, or inert files changed" if outside
+           else "only inert files changed")
+    return sorted(paths), why, []
+
+
+def _only_inert_changes(rec: dict, repo: str) -> list[str]:
+    """Paths that changed since the run, when none of them is an input of it (inert files, or for a Maven
+    build/unit/component run files outside the module it builds); [] otherwise."""
+    return scope_changes(rec, repo)[0]
+
+
+def _not_restored(rec: dict, repo: str, swapped: list[str]) -> list[str]:
+    """B186: switched files whose content now differs from the staged blob recorded when the run started. A record
+    from before `switched_index` falls back to the stricter test: no change against HEAD at all."""
+    from .gitio import dirty_paths as _dirty, git as _git, top as _top
+    start = rec.get("switched_index") or {}
+    try:
+        if not start:
+            return sorted(set(swapped) & set(_dirty(repo)))
+        root = _top(repo)
+        left = []
+        for p in swapped:
+            f = root / p
+            now = _git(root, "hash-object", "--", p).strip() if f.is_file() else ""
+            if not now or now != start.get(p):
+                left.append(p)
+        return left
+    except RuntimeError:
+        return list(swapped)
+
+
+def _switched_paths(repo: str, cwd: str | None, given: list[str]) -> tuple[list[str], str]:
+    """B186: `--switched` paths as repo-relative names, or the reason one is refused. Only a tracked file outside any
+    `src/` folder qualifies: a run-time switch (a test gateway mapping), never product or test source."""
+    if not given:
+        return [], ""
+    from .gitio import git, top
+    root = top(repo)
+    out = []
+    for item in given:
+        p = Path(item)
+        cands = [p] if p.is_absolute() else [Path(cwd or repo) / p, Path(repo) / p, root / p]
+        found = next((c for c in cands if c.is_file()), None)
+        if found is None:
+            return [], f"--switched {item}: no such file"
+        try:
+            rel = found.resolve().relative_to(root.resolve()).as_posix()
+        except ValueError:
+            return [], f"--switched {item}: outside the repository"
+        if "src" in rel.split("/")[:-1]:
+            return [], f"--switched {rel}: product or test source cannot be switched out of the digest"
+        if not git(root, "ls-files", "--", rel).strip():
+            return [], f"--switched {rel}: not a tracked file"
+        out.append(rel)
+    return sorted(set(out)), ""
 
 
 def _system_preflight(out: str, cwd: str, command: str = "") -> str:
@@ -571,7 +694,7 @@ def _system_preflight(out: str, cwd: str, command: str = "") -> str:
 def capture(repo: str, out: str, command: list[str], report: str | None = None, cwd: str | None = None,
             env: list[str] | None = None, timeout_min: float | None = None, fail_on: str | None = None,
             stall_min: float | None = None, role: str | None = None, kind: str | None = None,
-            caller: str | None = None) -> Result:
+            caller: str | None = None, switched: list[str] | None = None, expects: list[str] | None = None) -> Result:
     res = Result("run", inputs={"repo": repo, "command": " ".join(command)})
     if not command:
         return Result.not_run("run", "no command given (put it after --)")
@@ -610,16 +733,34 @@ def capture(repo: str, out: str, command: list[str], report: str | None = None, 
     cwd, space_note = _place_cwd(repo, cwd)
     if space_note:
         res.add("EVD-011", INFO, space_note)
+    swapped, why = _switched_paths(repo, cwd, switched or [])
+    if why:
+        res.add("EVD-025", BLOCK, f"not started: {why}",
+                remediation="--switched takes a tracked file outside src/ that the run switches and restores")
+        return res.finish()
     outp = Path(out)
     outp.parent.mkdir(parents=True, exist_ok=True)
     log = outp.with_suffix(".log")
     rec = {"command": " ".join(command), "argv": command, "cwd": str(Path(cwd or repo).resolve()),
            "repo": str(Path(repo).resolve()),
            "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-           "commit": head(repo), "worktree_digest": worktree_digest(repo), "dirty_paths": dirty_paths(repo),
+           "commit": head(repo), "worktree_digest": worktree_digest(repo, swapped),
+           "dirty_paths": dirty_paths(repo, swapped), "tree": "" if swapped else worktree_tree(repo),
            "exclude_digest": _exclude_digest(repo), "log": str(log.resolve())}
+    if swapped:
+        from .gitio import git as _git, top as _top
+        root = _top(repo)
+        rec["switched_paths"] = swapped
+        # B186: the staged blob is the file's delivered state, whether the switch happens before `adlc run` or
+        # inside its command, and whether or not the branch changes the file. The check requires it back there.
+        rec["switched_index"] = {p: _git(root, "rev-parse", f":{p}").strip() for p in swapped}
+        res.add("EVD-025", INFO, "left out of the tree digest as switched for the run and restored after it: "
+                                 + ", ".join(swapped) + " (the record's check requires them back at their staged "
+                                 "content as it was when the run started)")
     if role:
         rec["role"] = role
+    if expects:                                         # B219: the status codes the command asserts (MAN-024 reads them)
+        rec["expects"] = sorted({str(e).strip() for e in expects if str(e).strip()})
     if kind:
         rec["kind"] = kind
         gate = {"build": "build", "unit": "unit_tests", "component": "component_tests",
@@ -841,6 +982,26 @@ def show(record: str) -> Result:
     return res.finish()
 
 
+_TREES: dict[tuple[str, str, str], str] = {}
+
+
+def _tree_now(repo: str) -> str:
+    """B215: the git tree of the working state. A clean checkout is HEAD's tree (cheap); otherwise it is built once
+    per HEAD and uncommitted state, as several records are checked in one gates refresh."""
+    from .gitio import git, top
+    try:
+        root = str(top(repo))
+        dirty = dirty_paths(repo)
+        if not dirty and not git(root, "ls-files", "--others", "--exclude-standard").strip():
+            return git(root, "rev-parse", "HEAD^{tree}").strip()
+        key = (root, head(repo), worktree_digest(repo))
+    except RuntimeError:
+        return ""
+    if key not in _TREES:
+        _TREES[key] = worktree_tree(repo)
+    return _TREES[key]
+
+
 def run(record: str, repo: str) -> Result:
     res = Result("evidence", inputs={"record": record, "repo": repo})
     try:
@@ -850,18 +1011,37 @@ def run(record: str, repo: str) -> Result:
     missing = [k for k in REQUIRED if rec.get(k) in (None, "")]
     if missing:
         res.add("EVD-001", BLOCK, f"record misses {', '.join(missing)} (produce it with `adlc run`)")
+    swapped = [str(p) for p in (rec.get("switched_paths") or [])]
+    if swapped:
+        left = _not_restored(rec, repo, swapped)
+        bad = [p for p in swapped if "src" in p.split("/")[:-1]]
+        if left or bad:
+            where = "its staged content at the run's start" if rec.get("switched_index") else "HEAD"
+            res.add("EVD-025", BLOCK, f"a file the run switched is not back at {where}: " + ", ".join(left or bad),
+                    remediation="switch it back (for the rig gateway: run-local-stack.sh gateway 8086), so the tree "
+                                "matches what is delivered, then check again; if the branch's own change to it is "
+                                "unstaged, stage it (git add) and re-run")
+        else:
+            res.add("EVD-025", INFO, "switched for the run, restored now: " + ", ".join(swapped))
     try:
         stale = ""
         if rec.get("commit") and rec["commit"] != head(repo):
             stale = f"recorded at {rec['commit'][:10]}, HEAD is {head(repo)[:10]}: re-run on HEAD"
-        elif rec.get("worktree_digest") and rec["worktree_digest"] != worktree_digest(repo):
+        elif rec.get("worktree_digest") and rec["worktree_digest"] != worktree_digest(repo, swapped):
             stale = "uncommitted changes differ from what was tested: re-run"
-        if stale:
-            inert = _only_inert_changes(rec, repo)
-            if inert:
-                res.add("EVD-019", INFO, f"still valid: only inert files changed since the run ({', '.join(inert[:5])}"
-                                         f"{', …' if len(inert) > 5 else ''})")
+        if stale and rec.get("tree") and not swapped and _tree_now(repo) == rec["tree"]:
+            # B215: committing the tested files changes the commit, not what was tested. ARCH-REVIEW-FIXES re-ran the
+            # build, 4,414 unit tests, the component tests and both API rigs (~45 min) after a commit of the same files.
+            res.add("EVD-026", INFO, f"still valid: the files are the ones tested at {rec['commit'][:10]} "
+                                     f"(tree {rec['tree'][:10]}); only the commit is new")
+        elif stale:
+            unaffected, why, hits = scope_changes(rec, repo)
+            if unaffected:
+                res.add("EVD-019", INFO, f"still valid: {why} since the run ({', '.join(unaffected[:5])}"
+                                         f"{', …' if len(unaffected) > 5 else ''})")
             else:
+                if hits:      # I140: say which changed file made it stale
+                    stale += f" (changed inputs: {', '.join(hits[:5])}{', …' if len(hits) > 5 else ''})"
                 res.add("EVD-002", BLOCK, stale)
         if rec.get("exclude_digest") and rec["exclude_digest"] != _exclude_digest(repo):
             res.add("EVD-010", WARN, "exclude rules changed after the run (.gitignore, .git/info/exclude, or .git/config)")

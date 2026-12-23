@@ -21,7 +21,9 @@ hot_states:
   SYSTEM_TEST_EXECUTION: 500000
   PR_CLOSEOUT: 500000
 per_subagent: 500000       # one subagent run (USE-011). KM-COV-001: 8 testcase-designers at 2.3M-11.7M total each
+per_repair: 3000000         # I171: a repair after PR_CLOSEOUT (CI failure, valid comment), counted apart from per_task (USE-022)
 context_warn: 150000       # peak context of one call, orchestrator or subagent (USE-012): compact / split
+context_warn_1m: 400000    # USE-019 in a 1M-context main session (I116): 150k forced a compact per stage there
 wall_min: 360              # USE-015: task wall clock. A manifest usage.budget.wall_min overrides this.
 plan_session_min: 300      # USE-016: warn at 80% of the plan's 5-hour session
 plan_weekly_min: 2400      # USE-016: warn at 80% of a week's task wall clock in this tasks directory
@@ -31,10 +33,23 @@ by_task_type:              # recorded runs went past a flat 3M, so the cap follo
   refactor: {per_task: 8000000, wall_min: 480}
   database-migration: {per_task: 6000000, wall_min: 360}
   dependency-upgrade: {per_task: 4000000, wall_min: 240}
+  dependency-upgrade-fast: {per_task: 3000000, wall_min: 180}
   documentation: {per_task: 1000000, wall_min: 120}
   test-automation: {per_task: 4000000, wall_min: 240}
   incident: {per_task: 2000000, wall_min: 180}
   release: {per_task: 2000000, wall_min: 180}
+  port: {per_task: 1500000, wall_min: 120}            # I176: a finished change on another branch
+  port-adapted: {per_task: 2500000, wall_min: 180}
+  # I127: measured on PMS-, HOTLIST- and SYNCDATA-INTO-ADMIN (weighted): impact analysis 1.0-2.0M, design 1.2-3.9M,
+  # the largest subagent 1.1-2.6M, packets 23-28k chars, implementation 22M (hotlist, 8 batches). With the defaults each
+  # task opened with a budget exception and a `budget set`, a person's round trip with nothing to decide.
+  service-consolidation:
+    per_task: 24000000
+    per_state: 2500000
+    hot_states: {IMPLEMENTATION: 16000000, IMPLEMENTATION_REVIEW: 3000000, FRESH_CONTEXT_REVIEW: 3000000,
+                 SYSTEM_TEST_EXECUTION: 2000000, PR_CLOSEOUT: 2000000, DESIGN: 4000000}
+    per_subagent: 2500000
+    packet_max_chars: 30000
 by_risk:
   L3: {per_task: 12000000, wall_min: 600}
   L4: {per_task: 12000000, wall_min: 600}

@@ -46,7 +46,8 @@ ID_RX = re.compile(r"^[A-Za-z0-9._-]+$")
 KNOWN_TYPES = (
     "feature", "bug-fix", "refactor", "dependency-upgrade", "database-migration",
     "incident", "release", "test-automation", "module-onboarding", "documentation",
-    "dev-tooling", "bug-fix-fast", "service-consolidation",
+    "dev-tooling", "bug-fix-fast", "service-consolidation", "review-round",
+    "dependency-upgrade-fast", "port", "port-adapted",
 )
 
 
@@ -250,6 +251,13 @@ def _exclude(clone: Path, patterns: list[str]) -> None:
         info.write_text("\n".join(have + missing) + "\n", encoding="utf-8")
 
 
+def _write_doc(path: Path, doc: dict) -> None:
+    """Write the manifest and its checksum. `task worktree` and `task close` wrote it without the sidecar, so the next
+    check reported the task's own command as a hand edit (MAN-023)."""
+    path.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    manifest.stamp_manifest(str(path))
+
+
 def _in_place(doc: dict) -> bool:
     if (doc.get("workspace") or {}).get("checkout_mode") == "in_place":
         return True
@@ -269,10 +277,29 @@ def _worktree(task_id: str | None, base: str | None, branch: str | None, res: Re
     if _in_place(doc):
         wsp["checkout_mode"] = "in_place"
         wsp["clone"] = clone.as_posix()
+        if base:
+            # I118: in place, the task's base and branch were never recorded, so HOTLIST-INTO-ADMIN (stacked on the PMS
+            # merge's local commits) had the person run a script that wrote baseline_commit, base_ref and branch.
+            if not any(manifest._approval_live(doc, a, "base_branch") for a in doc.get("approvals", [])):
+                res.add("TSK-002", BLOCK, "ask the upstream base branch first: no approval base_branch on the task")
+                return res.finish()
+            try:
+                sha = gitio.git(clone, "rev-parse", "--verify", f"{base}^{{commit}}").strip()
+                here = gitio.git(clone, "rev-parse", "--abbrev-ref", "HEAD").strip()
+            except RuntimeError as e:
+                res.add("TSK-002", BLOCK, f"--base {base}: {e}")
+                return res.finish()
+            if branch and branch != here:
+                res.add("TSK-002", BLOCK, f"in place the task works on the checked-out branch {here}, not {branch}")
+                return res.finish()
+            repo = next(iter(manifest.changed_repos(doc)), None)
+            if repo is not None:
+                repo.update(path=clone.as_posix(), branch=here, base_ref=base, baseline_commit=sha)
+                res.add("TSK-010", INFO, f"base {base} ({sha[:12]}), branch {here}")
         ctx = workspace.context_dir(clone, doc)
         if ctx:
             _enable_plugin(clone, ctx)
-        path.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _write_doc(path, doc)
         res.add("TSK-010", INFO, f"work in place at {clone.as_posix()}; no worktree is created")
         return res.finish()
     tree = clone / ".adlc-work" / "worktrees" / task_id
@@ -300,7 +327,7 @@ def _worktree(task_id: str | None, base: str | None, branch: str | None, res: Re
     if ctx and ctx.parent != tree:
         wsp["context_dir"] = ctx.as_posix()
     _enable_plugin(tree, ctx)
-    path.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_doc(path, doc)
     res.inputs.update(worktree=tree.as_posix(), context=str(ctx or ""))
     if ctx is None:
         res.add("TSK-010", WARN, "no .adlc/ found in the clone or its worktrees: onboard the module first")
@@ -353,7 +380,7 @@ def _close(task_id: str | None, report: str | None, res: Result) -> Result:
         res.add("TSK-012", INFO, f"worktree {tree.as_posix()} removed (branch {w.get('branch', '?')} kept)")
     if wsp.get("worktrees") is not None:
         wsp["open_worktrees"] = sum(1 for w in wsp["worktrees"] if not w.get("removed_at"))
-    path.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_doc(path, doc)
     if doc.get("current_state") == "FINAL_REPORT":
         done = manifest.apply(str(path), "DONE", "adlc task close")
         for f in done.findings:
@@ -399,11 +426,8 @@ def _covers(doc: dict, path: str) -> bool | None:
         return None
     if any(_match(path, p) for p in approved):
         return True
-    for a in doc.get("approvals") or []:
-        if a.get("action") == "scope_change" and all(a.get(k) for k in ("approver", "reason", "scope", "timestamp")):
-            if any(_match(path, g) for g in str(a.get("scope", "")).replace(",", " ").split()):
-                return True
-    return False
+    from .change_scope import scope_grants
+    return any(_match(path, g) for _, g in scope_grants(doc))
 
 
 def _dirty_shared(doc: dict, task_id: str) -> str:
@@ -433,7 +457,8 @@ def _dirty_shared(doc: dict, task_id: str) -> str:
 def run(action: str, task_id: str | None = None, task_type: str | None = None,
         out: str | None = None, archive: str | None = None, base: str | None = None, branch: str | None = None,
         repos: list[str] | None = None, report: str | None = None, tracker_url: str | None = None,
-        inherit: str | None = None, from_jira: str | None = None, no_ticket: str | None = None) -> Result:
+        inherit: str | None = None, from_jira: str | None = None, no_ticket: str | None = None,
+        porting: bool = False) -> Result:
     res = Result("task", inputs={"action": action, "root": str(tasks_root())})
     if action == "close":
         return _close(task_id, report, res)
@@ -493,6 +518,10 @@ def run(action: str, task_id: str | None = None, task_type: str | None = None,
         if task_type not in KNOWN_TYPES:
             res.add("TSK-002", BLOCK, f"unknown type {task_type!r}: {', '.join(KNOWN_TYPES)}")
             return res.finish()
+        if task_type in ("port", "port-adapted") and not porting:
+            res.add("TSK-002", BLOCK, f"a {task_type} task is opened from the finished task it carries over",
+                    remediation="adlc task port --id <id> --from <finished task> --to <remote/branch>")
+            return res.finish()
         clones: list[Path] = []
         for r in repos or []:
             top = gitio.git(Path(r), "rev-parse", "--show-toplevel", check=False).strip() if Path(r).is_dir() else ""
@@ -536,6 +565,7 @@ def run(action: str, task_id: str | None = None, task_type: str | None = None,
                                 if a.get("action") in INHERITABLE_APPROVALS and not a.get("consumed_by")]
             doc["exceptions"] = [{**e, "inherited_from": inherit} for e in src.get("exceptions") or []
                                  if e.get("gate") in INHERITABLE_GATES and not e.get("removed_at")]
+            doc["inherited_from"] = inherit
         if from_jira and no_ticket:
             res.add("TSK-002", BLOCK, "pass either --from-jira or --no-ticket, not both")
             return res.finish()
@@ -552,6 +582,11 @@ def run(action: str, task_id: str | None = None, task_type: str | None = None,
         if no_ticket:
             doc["tracker"] = {"waived": {"action": "tracker_waiver", "approver": "user", "approver_type": "human",
                                          "reason": no_ticket, "scope": "no ticket", "timestamp": stamp}}
+        if inherit and doc.get("tracker"):
+            from .records import inherit_subtasks_waiver
+            carried = inherit_subtasks_waiver(doc)
+            if carried:
+                res.add("TSK-004", INFO, carried)
         dest.parent.mkdir(parents=True, exist_ok=True)
         from .audit import append_or_restore, snapshot
         saved = snapshot([dest])

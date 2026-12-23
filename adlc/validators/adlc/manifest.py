@@ -27,6 +27,7 @@
            accepted reason; a test suite no CI workflow runs (ci-coverage CIC-001) is refused on the same move
   MAN-020  at COMMIT_PR a bound deterministic gate is PASS but inputs_hash does not match the fields it reads now,
            or checked_at_commit is not the branch head; the staged change differs from the task worktree (MAN-022);
+           leaving COMMIT_PR for PR_CLOSEOUT, dco or branch_scope was not checked at the branch head;
            a tree-reading gate (build, unit_tests, diff_coverage,
            deterministic_validation, coding_standards, robustness, requirement_fit, test_integrity,
            migration_pairing, dependency_security, secrets, change_scope) is PASS but was not checked at that head
@@ -347,7 +348,13 @@ def _semantic(doc: dict, res: Result) -> None:
     for rec in doc.get("approvals", []) + doc.get("exceptions", []):
         missing = [k for k in APPROVAL_FIELDS if not rec.get(k)]
         if missing:
-            res.add("MAN-005", BLOCK, f"approval/exception for {rec.get('action', '?')} missing {', '.join(missing)}")
+            in_exc = rec in doc.get("exceptions", [])
+            res.add("MAN-005", BLOCK, f"{'exception' if in_exc else 'approval'} for {rec.get('action', '?')}"
+                                      f"{' on ' + str(rec.get('gate')) if in_exc and rec.get('gate') else ''} "
+                                      f"missing {', '.join(missing)}",
+                    remediation=f"the person retires the incomplete record: adlc approval remove --for "
+                                f"{rec.get('action', '?')} --approver <person> --reason <why>; then re-record it with "
+                                "every field if it is still needed")
         who = str(rec.get("approver", "")).lower()
         if rec.get("approver_type") == "agent" or who in agents or who.startswith("agent:"):
             res.add("MAN-010", BLOCK, f"{rec.get('action', '?')} approved by {rec.get('approver')!r}: "
@@ -733,7 +740,7 @@ def _gate_home(name: str) -> str:
     return ""
 
 
-def _required_gates(ctx: Ctx, res: Result, rule: str = "MAN-012") -> None:
+def _required_gates(ctx: Ctx, res: Result, rule: str = "MAN-012", manifest_path: str = "") -> None:
     excepted = {e.get("gate") for e in ctx.doc.get("exceptions", [])
                 if all(e.get(k) for k in APPROVAL_FIELDS) and not e.get("test_ids") and not e.get("removed_at")
                 and not foreign(e) and exception_live(e, ctx.doc)}
@@ -749,11 +756,36 @@ def _required_gates(ctx: Ctx, res: Result, rule: str = "MAN-012") -> None:
             continue
         if name in excepted and name not in NEVER_WAIVABLE:
             continue
+        from .exceptions import repo_standing
+        carried = repo_standing(ctx.doc, name)
+        if carried:
+            res.add("MAN-028", INFO, f"required gate {name} is covered by the repository exception {carried['from_task']} "
+                                     f"recorded ({carried['approver']}, follow-up {carried['follow_up']}): this task "
+                                     f"changes nothing under {carried['scope']}")
+            continue
         home = _gate_home(name)
         detail = f" ({ctx.doc.get('task_type') or DEFAULT_TYPE} template)"
         if not home:
             detail += "; this module has no check for it"
-        res.add(rule, BLOCK, f"required gate {name} is {status or 'not recorded'}{detail}")
+        fix = None
+        if name in CARRY_ACROSS_REPAIR and _in_repair(ctx.doc):                # I172
+            tid = ctx.doc.get("task_id") or "<task>"
+            fix = (f"re-run it, or, when both reviewers found the repair has no runtime effect on what {name} covers, "
+                   f"the person carries the earlier record over: adlc approval add --id {tid} --for gate_exception "
+                   f"--exception --gate {name} --approver \"<person>\" --reason \"repair after PR_CLOSEOUT: <files>; "
+                   f"reviewers: <runtime reach>\" --scope \"{tid} {name} carried across the repair\" "
+                   f"--no-follow-up \"the next task's run covers it\"")
+            if name in ("system_tests", "full_regression") and manifest_path and smoke_needed(manifest_path, ctx.doc):
+                fix += f"; the repair touches security, so carrying or waiving it still needs a role smoke (MAN-024): {SMOKE_FIX}"
+        res.add(rule, BLOCK, f"required gate {name} is {status or 'not recorded'}{detail}", remediation=fix)
+
+
+CARRY_ACROSS_REPAIR = {"system_tests", "component_tests", "branch_environment", "full_regression"}
+
+
+def _in_repair(doc: dict) -> bool:
+    return any(h.get("from") == "PR_CLOSEOUT" and h.get("to") in ("FAILURE_TRIAGE", "IMPLEMENTATION")
+               for h in doc.get("state_history") or [])
 
 
 def _patch(repo: str, base: str, cached: bool) -> str:
@@ -996,7 +1028,9 @@ def transition(manifest_path: str, to_state: str) -> Result:
         if not ok:
             fix = ("record the failure's class: adlc triage --class <AUTOMATION|CODE_UNDER_CHANGE|TEST_DATA|"
                    "ENVIRONMENT|...> --hypothesis \"...\" --evidence evidence/<record>.json"
-                   if "repair.classification" in why and src == "FAILURE_TRIAGE" else None)
+                   if "repair.classification" in why and src == "FAILURE_TRIAGE" else
+                   "read the PR's CI from GitHub: adlc pr record --pr <PR url>"          # B217
+                   if "pr.ci_status" in why or "pr.unresolved_threads" in why else None)
             res.add("MAN-007" if guard in extra else "TRN-002", BLOCK, f"guard not met for {to_state}: {why}",
                     remediation=fix)
     if src == "FRESH_CONTEXT_REVIEW" and to_state == "SYSTEM_TEST_EXECUTION":
@@ -1008,7 +1042,7 @@ def transition(manifest_path: str, to_state: str) -> Result:
     if to_state == "IMPLEMENTATION_REVIEW" and ctx.idx(src) < ctx.idx(to_state):
         _consolidation_evidence(manifest_path, doc, res)
     if to_state == "COMMIT_PR":
-        _required_gates(ctx, res)
+        _required_gates(ctx, res, manifest_path=manifest_path)
         from . import freshness
         freshness.enforce(doc, res)
         _worktree_agrees(doc, res)
@@ -1026,6 +1060,9 @@ def transition(manifest_path: str, to_state: str) -> Result:
         _helm_rendered(manifest_path, doc, res)
         _practice(doc, res, manifest_path)
         _deferred_here(manifest_path, doc, res)
+    if src == "COMMIT_PR" and to_state == "PR_CLOSEOUT":
+        from . import freshness
+        freshness.enforce_push(doc, res)
     if to_state == "IMPLEMENTATION":
         _as_built(manifest_path, doc, res)
     if src == "INTAKE":
@@ -1294,16 +1331,41 @@ def _base_tree(repo: str, base: str) -> Path | None:
     return dest
 
 
+def _repo_renames(repo: str, base: str) -> dict[str, str]:
+    """B187: moved path -> path at base, both as the practice scans name them (relative to `repo` for the branch, to
+    the archive root, the git top, for the base). {} when git cannot say."""
+    from .gitio import rename_sources, top
+    try:
+        root = top(repo)
+        prefix = Path(repo).resolve().relative_to(root.resolve()).as_posix()
+        pairs = rename_sources(repo, base)
+    except (RuntimeError, OSError, ValueError):
+        return {}
+    lead = "" if prefix in ("", ".") else prefix + "/"
+    return {new[len(lead):]: old for new, old in pairs.items() if new.startswith(lead)}
+
+
 def _keys(message: str) -> set[str]:
     return {k.strip() for k in message.split(":", 1)[-1].split(",") if k.strip()}
 
 
-def _only_new(findings: list, base_findings: list, base: str) -> list:
+def _renamed(message: str, renames: dict[str, str]) -> str:
+    """B187: the message as the base scan wrote it, when it names a file this task moved (`<path>: ...`)."""
+    name, sep, rest = message.partition(": ")
+    return f"{renames[name]}{sep}{rest}" if sep and name in renames else message
+
+
+def _only_new(findings: list, base_findings: list, base: str, renames: dict[str, str] | None = None) -> list:
     """BLOCK findings this task introduced; ones already present at `base` become WARN (history, a follow-up).
 
     A finding is pre-existing when the base scan reports the same rule and message. ROLE-001 lists keys, so only the
     keys missing on the branch but present on the base are compared, and the finding keeps just the new keys.
+
+    B187: `renames` (moved path -> its path at base, `gitio.rename_sources`) lets a finding in a moved file match the
+    base finding under the file's old name, as robustness and coding-standards already do. Without it, a service
+    merge that moves a whole module blocked COMMIT_PR on every finding the module already had.
     """
+    renames = renames or {}
     seen = {(f.rule_id, f.message) for f in base_findings if f.severity == BLOCK}
     base_roles = set().union(*[_keys(f.message) for f in base_findings if f.rule_id == "ROLE-001"] or [set()])
     out = []
@@ -1320,6 +1382,10 @@ def _only_new(findings: list, base_findings: list, base: str) -> list:
         elif (f.rule_id, f.message) in seen:
             f.severity = WARN
             f.message += f" (already on base {base[:12]}: not introduced by this task)"
+        elif (f.rule_id, _renamed(f.message, renames)) in seen:
+            f.severity = WARN
+            old = _renamed(f.message, renames).partition(": ")[0]
+            f.message += f" (already on base {base[:12]} as {old}, moved by this task: not introduced by it)"
         out.append(f)
     return out
 
@@ -1364,7 +1430,8 @@ def _practice(doc: dict, res: Result, manifest_path: str = "") -> None:
         probe = run(path, decisions)
         base = _repo_base(doc, entry)
         tree = _base_tree(path, base) if base else None
-        found = _only_new(probe.findings, run(str(tree), decisions).findings, base) if tree is not None             else [f for f in probe.findings if f.severity == BLOCK]
+        found = (_only_new(probe.findings, run(str(tree), decisions).findings, base, _repo_renames(path, base))
+                 if tree is not None else [f for f in probe.findings if f.severity == BLOCK])
         res.findings.extend(_rule_approved(manifest_path, found))
 
 
@@ -1482,6 +1549,26 @@ def _refactor_smoke(manifest_path: str, doc: dict, res: Result) -> None:
     from .systest import BEHAVIOUR_PRESERVING
     if doc.get("task_type") not in BEHAVIOUR_PRESERVING or not _waived_suite_gates(doc):
         return
+    if not touches_security(doc):
+        return
+    if not smoke_proved(manifest_path):
+        res.add("MAN-024", BLOCK, "refactor touches security or exception handling and waives system_tests or full_regression: "
+                "record a real-stack smoke that asserts 401/403", remediation=SMOKE_FIX)
+
+
+SMOKE_FIX = ("adlc run --kind smoke --expect 401 --expect 403 --out <task>/evidence/smoke.json -- "
+             "<script that calls the stack and exits non-zero when a status differs>")
+
+
+def smoke_needed(manifest_path: str, doc: dict) -> bool:
+    """I173: whether waiving or carrying the suite would still leave MAN-024 asking for a role smoke, so the person
+    is told with the waiver line, not after it."""
+    from .systest import BEHAVIOUR_PRESERVING
+    return (doc.get("task_type") in BEHAVIOUR_PRESERVING and touches_security(doc)
+            and not smoke_proved(manifest_path))
+
+
+def touches_security(doc: dict) -> bool:
     touched = False
     for entry in (doc.get("scope") or {}).get("repositories") or []:
         path = entry.get("path") or ""
@@ -1498,22 +1585,35 @@ def _refactor_smoke(manifest_path: str, doc: dict, res: Result) -> None:
             continue
         if any(re.search(r"(?i)(security|exception|auth)", p) for p in names):
             touched = True
-    if not touched:
-        return
+    return touched
+
+
+def smoke_proved(manifest_path: str) -> bool:
     folder = Path(manifest_path).parent / "evidence"
-    proved = False
-    if folder.is_dir():
-        for path in list(folder.glob("smoke*.json")) + list(folder.glob("system-tests*.json")):
-            try:
-                text = path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            if "401" in text or "403" in text:
-                proved = True
-    if not proved:
-        res.add("MAN-024", BLOCK, "refactor touches security or exception handling and waives system_tests or full_regression: "
-                "record a real-stack smoke that asserts 401/403",
-                remediation="adlc run --kind system --out <task>/evidence/smoke.json -- <suite with a role-negative case>")
+    if not folder.is_dir():
+        return False
+    return any(_smoke_proves(p) for p in list(folder.glob("smoke*.json")) + list(folder.glob("system-tests*.json")))
+
+
+def _smoke_proves(path: Path) -> bool:
+    """B219: a passing `adlc run` record holds the command and exit code, not the output. It proves 401/403 when it
+    names them (--expect, or on its command line) and passed; a system-tests record still counts by its text."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    try:
+        rec = json.loads(text)
+    except ValueError:
+        rec = None
+    if isinstance(rec, dict) and "exit_code" in rec:
+        if rec.get("exit_code") != 0 or rec.get("role") == "baseline":
+            return False
+        named = set(map(str, rec.get("expects") or [])) | set(re.findall(r"\b40[13]\b", str(rec.get("command") or "")))
+        if named & {"401", "403"}:
+            return True
+        return path.name.startswith("system-tests") and ("401" in text or "403" in text)
+    return "401" in text or "403" in text
 
 
 LOOP_WARN_ROUND, LOOP_STOP_ROUND = 2, 3
