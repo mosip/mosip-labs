@@ -1213,7 +1213,10 @@ def test_adding_tests_passes_and_strict_blocks_edits(svc):
     p = svc / "src/test/java/x/SvcTest.java"
     p.write_text(p.read_text().replace("}\n}\n", "}\n  @Test\n  void three() { assertTrue(true); }\n}\n"))
     assert test_integrity.run(str(svc), "HEAD").status == "PASS"
-    assert "TIN-005" in ids(test_integrity.run(str(svc), "HEAD", strict=True))   # refactor: no test edits at all
+    strict = test_integrity.run(str(svc), "HEAD", strict=True)
+    assert "TIN-012" in ids(strict) and "TIN-005" not in ids(strict)   # I160: a refactor may add tests
+    p.write_text(p.read_text().replace("assertEquals(1, new Svc().f())", "assertEquals(1, new Svc().f() * 1)"))
+    assert "TIN-005" in ids(test_integrity.run(str(svc), "HEAD", strict=True))   # editing a test still blocks
 
 
 # --- migration pairing -----------------------------------------------------------------------------------
@@ -2321,6 +2324,10 @@ def test_tracker_required_to_leave_input_validation(tmp_path):
     d["tracker"]["confirmed_by"] = "mohan"
     assert manifest.transition(write(tmp_path, d), "REQUIREMENT_ANALYSIS").status == "PASS"
     w = _intake(tracker={"waived": {"action": "tracker_waiver", **HUMAN}})                     # the user declined, with a reason
+    for began in ("", "1.8.0"):                                                                # the ticket is mandatory
+        w["adlc_version"] = began
+        assert "MAN-017" in ids(manifest.transition(write(tmp_path, w, "w.json"), "REQUIREMENT_ANALYSIS"))
+    w["adlc_version"] = "1.2.0"                                                                # started before the rule
     assert manifest.transition(write(tmp_path, w, "w.json"), "REQUIREMENT_ANALYSIS").status == "PASS"
     assert manifest.transition(write(tmp_path, _intake(), "wait.json"), "WAITING_FOR_USER").status == "FAIL"  # needs resume_state
     assert manifest.transition(write(tmp_path, _intake(resume_state="INPUT_VALIDATION"), "wait2.json"),
@@ -2941,8 +2948,8 @@ def test_section_17_capabilities(svc, tmp_path, monkeypatch):
     saved = json.loads((tmp_path / "tasks" / "jira-1" / "task-manifest.json").read_text(encoding="utf-8"))
     assert saved["tracker"]["system"] == "jira" and saved["tracker"]["key"] == "MOSIP-3"
     bare = task.run("new", "none-1", "documentation", no_ticket="spike with no ticket")
-    assert json.loads((tmp_path / "tasks" / "none-1" / "task-manifest.json").read_text())["tracker"]["waived"]["reason"].startswith("spike")
-    assert bare.status == "PASS"
+    assert bare.status == "FAIL" and not (tmp_path / "tasks" / "none-1" / "task-manifest.json").exists()
+    assert task.run("new", "none-1", "documentation").status == "PASS"
 
     clone = tmp_path / "clone"
     clone.mkdir()

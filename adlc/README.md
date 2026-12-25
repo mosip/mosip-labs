@@ -454,7 +454,23 @@ Hooks, session start, Cursor, and Claude do not open it. Leave it closed and the
 adlc ui                 # print the address and open a browser
 adlc ui --no-open       # print the address only
 adlc ui --port 8765
+adlc ui --learn         # open on the Learn tab
 ```
+
+#### Learn tab
+
+An approval is worth more when the person understands what they approve. The Learn tab teaches the task's change to someone who may never have opened the module:
+
+1. **Happening now:** what the current step is for, in one plain sentence.
+2. **How well you know the module:** new, some, well, or no lessons. You choose once per module. It sets how much is explained.
+3. **The change:** the problem, the parts it goes through, and the words you need.
+4. **Follow one example:** the same request before and after the change, step by step, with the real lines of code.
+5. **You choose first:** pick an option, then see what was chosen and why.
+6. **Explain it back:** write it in your words, then compare. "I don't know yet" is a fine answer.
+7. **Your questions:** the AI session answers at its next step. The page has no AI of its own.
+8. **What you can do now:** tick what you could do without help. It is kept per module.
+
+The agent writes the lesson before the plan's approval and updates it when the change is finished (`<task>/learn/lesson.yaml`, from `templates/lesson.yaml`). Your answers stay on this machine: `<task>/learn/learner.json` and `~/.adlc/learning.json`. Nothing on this tab blocks a move or grades you. Lessons are written for features, bug fixes, refactors, migrations, consolidations, dependency upgrades and test automation, not for fast upgrades, documents or review rounds. They cost tokens; `adlc learn level --level off` stops them for a module.
 
 ### <span style="background:#fff8e1;color:#f57f17;border-bottom:3px solid #f57f17;padding:1px 8px;border-radius:4px">A list of Jira bugs</span>
 
@@ -820,7 +836,7 @@ Dashed arrows are loop-backs. From any state the orchestrator can also go to:
 - **Branch env:** `SYSTEM_TEST_EXECUTION` needs `branch_environment` PASS (Q8: the env runs this branch, not released).
 - **Base branch:** `REPO_READY` needs approval `base_branch`, asked before any branch exists.
 - **Commit:** `COMMIT_PR` needs `quality_gate`, `full_regression`, `secrets`, approval `commit_pr`, and every `required_gates` entry of the template (MAN-012).
-- **Push and PR:** `COMMIT_PR -> PR_CLOSEOUT` (where push and PR happen) needs `dco`, `branch_scope`, `change_scope` and approval `push_and_pr`.
+- **Push and PR:** `COMMIT_PR -> PR_CLOSEOUT` (where push and PR happen) needs `dco`, `branch_scope`, `change_scope` and approval `push_and_pr`. `dco` and `branch_scope` must have been checked at the current HEAD (MAN-020); the post-shell hook refreshes them right after `git commit`.
 - **PR closeout:** `PR_CLOSEOUT` moves forward only with `pr.ci_status == PASS`, `pr.valid_comments_open == 0` and `pr.monitoring` set.
 - **Deployment:** `AUTHORIZED_DEPLOYMENT` needs `release_readiness`, `environment_class == non-production` and approval `deploy`.
 - **Gates checked when their state ends (TRN-004):** leaving a state on the main line checks the gates it owns that a later
@@ -853,7 +869,7 @@ flowchart LR
 
     R["Request"] --> SP{"adlc split"}
     SP --> FULL["Full path<br/>feature · bug-fix · refactor<br/>dependency-upgrade · database-migration<br/>test-automation · release"]
-    SP --> SHORT["Short path<br/>bug-fix-fast · dev-tooling<br/>documentation · incident<br/>module-onboarding"]
+    SP --> SHORT["Short path<br/>dependency-upgrade-fast<br/>bug-fix-fast · dev-tooling<br/>documentation · incident<br/>module-onboarding"]
     SP --> MERGE["service-consolidation<br/>one decision per clash"]
     class R c0
     class SP c1
@@ -872,6 +888,7 @@ flowchart LR
 | `bug-fix` | L2 | 23 | a test that **fails on the base** first (`reproduction`); minimal fix | reproduction, build, unit, diff coverage, component, deterministic, coding standards, test integrity, traceability, full regression, secrets, change scope |
 | `refactor` | L2 | 21 | strict test integrity: no test may change | design, build, unit, diff coverage, component, deterministic, coding standards, test integrity, full regression, secrets, change scope |
 | `dependency-upgrade` | L2 | 21 | analysis of the **resolved** version; dependency security | design, build, unit, deterministic, test integrity, dependency security, full regression, secrets, change scope |
+| `dependency-upgrade-fast` | L2 | 16 | the start for every version bump: build, CI, image and docs files only, one approval batch, one review. The diff decides: a change to what ships needs one smoke run against the base, a check/test/publish plugin bump does not; a source change widens to `dependency-upgrade` (`adlc upgrade`) | build, unit, dependency security, branch environment, secrets, change scope, token budget |
 | `database-migration` | L3 | 26 | paired upgrade/rollback; approval `migration_review`; disposable-DB staged validation | design, testcase, migration pairing, build, unit, diff coverage, component, deterministic, test integrity, system tests, full regression, secrets, change scope, release readiness |
 | `incident` | L0 | 7 | read-only: telemetry, timeline, hypotheses, postmortem; a fix becomes a new bug-fix task | secrets |
 | `release` | L3 | 10 | readiness, rollback plan, non-production deploy only, post-deployment checks | release readiness, post deployment |
@@ -880,6 +897,7 @@ flowchart LR
 | `documentation` | L2 | 16 | docs-only change in a module repo (e.g. publishing reviewed `.adlc/development/`/`.adlc/qa/`); one independent review; `full_regression` not applicable (template `not_applicable_gates`) | deterministic, secrets, change scope |
 | `dev-tooling` | L1 | 13 | scripts, compose and docs; smoke checks, not the feature acceptance loop | secrets, change scope, token budget |
 | `bug-fix-fast` | L1 | 12 | confirmed root cause: failing test, fix, one review. A wider fix uses `bug-fix` | reproduction, unit, secrets, change scope, token budget |
+| `review-round` | L2 | 14 | the comments of one review fixed together: the person closes the round, a design comment gets its own task, the API rigs run only for a behaviour comment (`adlc round`) | build, unit, deterministic, coding standards, secrets, change scope, token budget |
 | `service-consolidation` | L3 | 21 | two services into one deployable with no behaviour change: everything `refactor` proves, plus a decision for each clash (Helm, beans, properties, schedulers, URLs, rollback, local run) when leaving DESIGN, `compatibility` / `config-merge` / `beans` evidence, and a local run with mocks when `local_run` asks for one | design, build, unit, diff coverage, component, deterministic, coding standards, test integrity, full regression, system tests, secrets, change scope |
 
 A request that mixes types takes the stricter template or is split (`adlc split` flags a refactor plus a dependency upgrade). The risk tier comes from the template
@@ -1224,7 +1242,7 @@ flowchart TB
 - **Every user-facing criterion is automated:** an `api` or `ui` acceptance criterion without a system-level automated test is blocked (TRC-008). One without a result on the branch build is blocked too (TRC-009).
 - **System tests and regression can't be quietly skipped:** they can't be marked "not applicable" in code flows (MAN-015). System tests are skipped only by a human-approved deferral to a named environment and date (the post-merge run becomes a follow-up task); the full regression only by `adlc regression-decision --waive` with the user named ([7.2](#72-full-regression-run-reuse-waive-fix-or-defer)).
 - **No PR with an open defect:** the PR is refused while a defect caused by the change is open, or while a pre-existing one hasn't been raised (MAN-014).
-- **No design or code without a ticket:** nothing moves past INPUT_VALIDATION, in any task type, until a GitHub issue or Jira item is linked and the user confirmed it, ADLC Framework created one on the user's approval (`create_tracker_item`), or the user waived it with a reason (MAN-017, `tracker_guard`). Tasks already past INPUT_VALIDATION are caught at their next move. DONE needs the closure comment on the ticket posted on approval (`tracker_comment`) or declined.
+- **No design or code without a ticket:** nothing moves past INPUT_VALIDATION, in any task type, until a GitHub issue or Jira item is linked and the user confirmed it, or ADLC Framework created one on the user's approval (`create_tracker_item`; MAN-017, `tracker_guard`). The ticket cannot be waived. A closed ticket is reopened only after the user agrees (`reopen_tracker_item`, `adlc tracker state`). Tasks already past INPUT_VALIDATION are caught at their next move. DONE needs the closure comment on the ticket posted on approval (`tracker_comment`) or declined.
 - **Subtasks under the ticket:** past GITHUB_PLANNING, one subtask per kind the template lists (default testcase, implementation, testing, review, pr; GitHub sub-issue or Jira sub-task), linked or created on approval `create_tracker_subtasks`, or waived by the user (MAN-018). Each gets a closure comment (posted on approval or declined) before DONE.
 - **Waivers get a follow-up:** by FINAL_REPORT every known limitation and gate exception links a ticket or task, or a reason the user accepted (MAN-019). A test suite no CI workflow runs is refused on the same move unless accepted (`ci-coverage`).
 - **Untrusted input:** a change that parses input it does not control needs ACs for input size, nesting depth, memory, time and error behaviour (REQ-005), and a threat review by the security-engineer before test design (PKT-005).
@@ -1434,9 +1452,9 @@ state goes over its cap.
 2. Cut a worktree and branch from that upstream ref exactly; never from local or `origin`.
 3. Carry only the task's commits. Origin- or local-only changes go in only on explicit request.
 4. Sign every commit (`git commit -s`, DCO) with no `Co-authored-by:` trailer (the commit names only its human author;
-   the hook refuses it, GRD-010, and the `dco` gate checks every commit, DCO-003), and put the tracker key in the subject (Jira `PROJ-1` or GitHub `#N`;
+   the hook refuses it, GRD-010, and the `dco` gate checks every commit, DCO-003), and start the subject with the tracker key, `<KEY>: <summary>` (Jira `PROJ-1` or GitHub `#N`; GRD-024, BR-009;
    `adlc branch --manifest <m>` reads `tracker.key` + `requirements.story_keys`, BR-002).
-   The PR title starts with the key: `<KEY>: <summary>` (e.g. `MOSIP-38854: Handle missing identity name fields in
+   The PR title starts with the key too: `<KEY>: <summary>` (e.g. `MOSIP-38854: Handle missing identity name fields in
    NotificationService`); the hook refuses `gh pr create` / `gh pr edit --title` otherwise (GRD-009).
 5. Push to `origin` (the fork) and open the PR against the same upstream branch.
 
@@ -1589,8 +1607,8 @@ flowchart TB
 | `manifest` | MAN-001..027, TRN-001..007 | schema first; template projection; guards; a non-default legal move needs `--note` (TRN-007); gate freshness at COMMIT_PR (MAN-020); the commit checkout must match the task worktree (MAN-022); a checksum sidecar catches a hand edit (MAN-023); linked repos. `--to <STATE> [--apply]` |
 | `run` / `evidence` / `show` | EVD-001..016 | runs the command and records exit code, commit, worktree digest, `java_version`, `checks[]` (`PASS`/`FAIL` lines) and `changed_since_previous_run`; `--env` names only; `--timeout` / `--fail-on`; reports kept (EVD-006); a third identical failure stops (EVD-013); Maven uses the task's `m2` when the record sits under `evidence/` (EVD-014); a relative `-f` is tried from the caller's directory; `-am` is dropped after a passing `reactor-install.json` (EVD-016). `show <record>` prints the exit code and the check lines |
 | `clip` | CLIP-001..002 | digest of a log (`--file`) or of a command (`clip -- <cmd>`); cap `clip_max_chars` |
-| `change-scope` | SCP-001..003 | changed files inside `scope.approved_paths`; CI/build/deploy/config files always need `scope_change` |
-| `test-integrity` | TIN-001..009 | JUnit/TestNG and Jest/Vitest/Mocha: removed, disabled or focused tests, fewer assertions, deleted files; `--strict` for refactors. The first clean pass freezes the test tree (TIN-009), including an empty map |
+| `change-scope` | SCP-001..008 | changed files inside `scope.approved_paths`; `.adlc/` and `.claude/` stay out of product changes (SCP-008, approval `ship_adlc_files`); CI/build/deploy/config files always need `scope_change` |
+| `test-integrity` | TIN-001..013 | JUnit/TestNG and Jest/Vitest/Mocha: removed, disabled or focused tests, fewer assertions, deleted files; `--strict` for refactors. The first clean pass freezes the test tree (TIN-009), including an empty map; a file that only gains tests (TIN-012) and a same-body rename (TIN-013) need no approval |
 | `diff-coverage` | DCV-001..006 | JaCoCo XML or lcov.info + git diff: share of changed lines tested, missing files, stale reports; a class the module's JaCoCo excludes leave out at the base is DCV-006 (not measured) |
 | `trace` | TRC-001..011 | AC to code to test to result; `depends_on.task` also reads that task's `test_results` (TRC-010). An nfr that states a time or latency limit needs a test whose result is PASS (TRC-011); without that link it blocks (TRC-002) |
 | `coding-standards` | STD-001..005 | repo's own spotless/checkstyle/eslint/prettier must have a fresh `adlc run` record; production diff must not add debug leftovers; blocks review |
@@ -1605,14 +1623,14 @@ flowchart TB
 | `skill-surface` | HRN-001..004, OVL-001..002, SCN-001..002, LFT-001..005 | Claude skill and Cursor rule load (description cap 1024, body estimate 5000 tokens); operating-prompt rule ids are in both copies; invisible Unicode and role-tags in `skills/`, `agents/`, `knowledge/`; skill lift is recorded and does not fail the merge (`evals/skill-lift.md`) |
 | `evals` | EVAL-001..005 | frozen `automated_by` nodeids; `--pack frozen` needs `expected-outcomes/` |
 | `cold-start` | CS-001..005 | new-machine kit (frozen pack, adapters, synthetic `--apply`, CI spec jobs) |
-| `task` | TSK-001..013 | `new --repo`, `--tracker-url`, `--from-jira`, `--no-ticket <reason>`, `--inherit`. `worktree` cuts a branch; `checkout_mode: in_place` or approval `worktree_exception` stays in the clone and close does not remove it. `export`/`import`; `start` is a conductor |
+| `task` | TSK-001..013 | `new --repo`, `--tracker-url`, `--from-jira`, `--inherit`. `worktree` cuts a branch; `checkout_mode: in_place` or approval `worktree_exception` stays in the clone and close does not remove it. `export`/`import`; `start` is a conductor |
 | `queue` | QUE-001..008 | `add --jira <key-or-/browse/-url>` (repeat for a list) creates one `bug-fix` task each; `--fast` is `bug-fix-fast`. `pr --url` stores the pull request, then `next` makes the following bug current. A blocked bug is parked and the next does not start. Later bugs read `packets/REPO.md` and `.adlc/development/local-context.md` instead of discovering the repository again. No commit, push, or pull-request approval, and no state change |
 | `migration` | MIG-001..004 | upgrade/rollback and release/revoke pairs; released scripts immutable; destructive statements flagged |
 | `regression` | REG-001..010 | base vs branch from TestRig full reports, DSL TestRig scenario reports (`Scenario_<n>`; another `DSL-<env>-<level>` blocks) or surefire XML; pass-to-fail and failing new tests block; one report per language is paired by `<env>-<module>-<lang>` and a missing branch run blocks (REG-009); `--out` copies the compared reports into the task; `--baseline-from-user --approver` reuses the user's base run (REG-010); `--manifest` honours deferrals |
 | `regression-decision` | RGD-001..004 | the user's one decision: `--waive` (no code change / user waiver), `--fix` (approval `regression_fix`), `--defer --bug <KEY>` (one exception for every break + raised defect) |
 | `service` | SVC-001..008 | `start --name --cwd --ready-url [--copy-from] -- <command>` runs a server in the background (the DSL packet creator) and returns once the URL answers, the process dies (log tail, secrets masked) or `--ready-timeout` passes; refuses a busy port and a `--cwd` git could commit; `health`, `stop` (whole process tree), `list` |
-| `creds` | CRD-001..004 | `merge --from <values> --into <props>`: env values into a worktree config by key, names only in the output, tracked file skip-worktree, original kept; `restore` puts it back |
-| `branch` · `dco` | BR-001..005 · DCO-001..003 | fork model; signed-off commits; no `Co-authored-by:` trailer (DCO-003) |
+| `creds` | CRD-001..007 | `merge --from <values> [--save] --into <props>` (or `--from-tracked <committed file> --key SRC=DEST`, or no source: `~/.adlc/creds/<repository>.properties`): env values into a worktree config by key, names only in the output, tracked file skip-worktree, original kept; `restore` puts it back |
+| `branch` · `dco` | BR-001..009 · DCO-001..006 | fork model; signed-off commits; no `Co-authored-by:` trailer (DCO-003). `dco --manifest <m>` checks the task's commits and counts, per author, the unsigned ones the PR carries below them (DCO-004). BR-008: a PR over 250 commits, which GitHub's DCO app cannot judge |
 | `secrets` | SEC-001..005 | gitleaks when present; values never printed; the gate scores added lines only; role lists (`mosip.role.*`, `A,B`) are not credentials; reviewed false positives by `sha256:<fingerprint>` in `.adlc/secrets-allow.txt` |
 | `tools` | TOOL-000..003 | capabilities from `core/tools.yaml` + active pack overlay; numbered enable steps; `--task-type` (default: the active task's) skips what only other task types need (TOOL-003) |
 | `pack` | PCK-001..002 | show / list / `--set` product pack (`mosip` default, `generic` for a non-MOSIP repo) |
@@ -1621,12 +1639,18 @@ flowchart TB
 | `discover` | DSC-001..009, ONB-008..010 | module onboarding drafts. After discovery, a missing dependency scanner, a missing `local-dev-setup/docker-compose.yml`, or no `helm` on PATH is a warning. A `helm/**` change needs `evidence/helm-template.json` with `helm template` and `ct lint` (HELM-001) |
 | `guard` | GRD-001..017 | commit/push/PR gated; **GRD-005** `git commit -s` because DCO checks the human author; **GRD-010** refuses `Co-authored-by` for the same reason; **GRD-014** `packet submit` only from a specialist (`ADLC_SUBAGENT=1`); **GRD-015** the orchestrator does not write `packets/<STATE>.md`; **GRD-016** the orchestrator does not `sed` `src/` or tests; **GRD-017** a tracker write needs its approval first; **GRD-011** a dirty path outside `approved_paths` after a shell |
 | `manifest --next` / `status` | NXT-001..004, STS-001 | every legal move and each precondition with its state; repair attempts left, open approvals. Read these before offering the user a choice |
+| `budget` | BUD-001..002, REC-001 | `set` (the person's limits; `--hot-state STATE=N` raises one state's cap), `estimate [--like <task>] [--scale F]` (caps and task total sized from earlier tasks' usage.json, with the lines to approve with the plan; I158) |
+| `pr` | PRR-001..007 | `record --pr <url>`: the PR's url, title, head, CI checks (FAIL / PENDING / PASS, the failing ones named) and unresolved threads, read with `gh` into `pr`. Only the checks the base branch requires decide `pr.ci_status`; every check does when that list is empty or unreadable. An optional failure is PRR-006, a required check that never reported PRR-007. A failing DCO check is told apart: GitHub could not read the PR (PRR-004, a maintainer sets it) or a sign-off is missing (PRR-005). PR_CLOSEOUT -> FAILURE_TRIAGE needs `pr.ci_status` FAIL or a failing optional check |
+| `round` | RVR-001..011 | a `review-round` task's points, discussed first: `add --comment <id> --summary <t> --class local\|code\|behaviour\|design [--impact <area>] [--file <path>]`, `agree --fix <what> --why <why> [--summary <as agreed>]`, `drop --why <why not>`, `defer --follow-up <task> --why <direction>`, `list`, `close --approver <person> --reason <r>` (the person, when the review is complete; the round cannot start coding before it), `resolve --comment <id> --status fixed\|replied --note <commit or reply>`, `plan` (steps and typical minutes from earlier tasks) |
+| `upgrade deps` | JLV-001..010 | a Java level change, on both upgrade types: the class-file level of every resolved, packaged and runtime-loaded jar and the Java of the image, against `--target`. Own jars (`own_groups` in the pack) left below it, unpublished versions, jars newer than the image, undeclared runtime jars and records from another JDK block the commit |
+| `upgrade` | UPG-001..006 | a `dependency-upgrade-fast` task: `classify` (build-only, runtime, or outside the fast path, with the reasons), `approve --approver <person> --base <remote>/<branch>` (the plan, base, commit and push approvals in one file for `approval batch`), `baseline` (an earlier system run of the same files as the base), `widen --reason <why>` (to the full `dependency-upgrade`, keeping the records) |
 | `review` / `approval` / `limitation` / `tracker` / `ac` / `paths` / `decision` / `batch` | REC-001..005 | write records through a command. `review record` accepts `PASS_CONDITIONAL` with `--condition` and `--evidence`. `approval add --for standing` names gates and an expiry. `approval add` runs from the main session after the person said yes, and their Allow on the hook prompt is the approval (APR-003). `approval request` waits 30 minutes and then becomes a refusal; `approval list` prints what is still open; `task stop` cancels those requests. `wall_min` pauses while the task is in `WAITING_FOR_USER` or a `wait:` step. `ac add` requires `WHEN <event> THE SYSTEM SHALL <response>`; `ac amend --ac <id> --text <t> --by <person> --reason <r>` restates one the person changed and keeps the old text in `amended[]`. `decision add/reopen` and `ac amend` are person decisions under APR-003 too. `approval add --exception --gate <g>` implies `--for gate_exception` and scope `<g>`. `tracker preview` lists what a write would create. `paths set` / `paths base`, `decision add`, `batch record` |
+| `learn` | LSN-001..006 | the person's lesson: `show`, `check` (every part present, every code reference real), `level --level new\|some\|well\|off` (kept per module), `answer --question <id> --text <t>`. Warnings only on a state move; `adlc ui --learn` shows it |
 | `ci-coverage` | CIC-001..003 | test suites the task ran that no CI workflow runs (checked on the move to FINAL_REPORT) |
 | `resume` | TSK-009 | `adlc resume [<id>]`: writes `HANDOVER.md` from the manifest (state, open findings, attempts, next commands) and makes the task active; run it instead of writing a hand-over |
 | `rails` | RAIL-001 | proves the refusals still fire: subagent approval (APR-003), force-push, secret redaction, a missing escalation approval, an empty test freeze (TIN-009), and a budget reserve (USE-014/015) |
 | `as-built record` | ASB-001..002 | records `evidence/as-built.json` for the current HEAD so IMPLEMENTATION can proceed after the person has reviewed the move |
-| `gates refresh` | GAT-001..004 | re-runs the gates a command decides and records the result. Read-only gates for that state run together (up to four); `deterministic_validation` runs after the checks it reads. `--all` after a code change, at the quality gate. `--rerun` runs one recorded build or unit suite at a time, before those reads, and never re-runs system tests. Review and human gates are never touched |
+| `gates refresh` | GAT-001..007 | re-runs the gates a command decides and records the result. Read-only gates for that state run together (up to four); `deterministic_validation` runs after the checks it reads. `--all` after a code change, at the quality gate. A PASS whose inputs did not change is kept (GAT-007); `--force` re-checks it. `--rerun` runs one recorded build or unit suite at a time, before those reads, and never re-runs system tests. Review and human gates are never touched |
 | `task activate` / `worktree` | TSK-008, TSK-010 | pin the active task in `.adlc-work/active-task`; create a task worktree a session can run in (ADR-0009) |
 | `practice` | SMK-001, PTH-001, API-001, EOL-001, AUTH-001..002, RUN-001, TST-001, PKG-001, CFG-003, LOG-001, ACT-001 | smoke producers, URL-built paths, removed or end-of-life APIs (`core/dependency-policy.yaml`), token failures that are not 401, auth handlers that return success, a catch that exits 0, a web test that only asserts success, packaged credentials, empty secret or role keys, info logs of a body or address, actuator `restart`/`refresh`/`*` |
 | `http-contract` | ADV-001..002, ROLE-001..002 | every `@ControllerAdvice` and its `@Order` (including `Advice.class` in jars); a source `@Order` needs 401 and 403 in evidence; `authorizedRoles.getX()` must have a test-config value; HTTP status base vs branch when both records exist |
@@ -1737,7 +1761,31 @@ python -m adlc run --repo <worktree> --cwd <worktree>/api-test --out .adlc-work/
 
 # the user's environment values into the worktree config for the run, then back out (keys only in the output)
 python -m adlc creds merge --from <values file> --into <worktree>/api-test/src/main/resources/config/<module>.properties
+# a local stack's dev value the repository commits (read from HEAD, not the working copy; untracked files are refused)
+python -m adlc creds merge --from-tracked <worktree>/admin/local-dev-setup/deps/docker-compose.yml \
+    --key POSTGRES_PASSWORD=postgres-password --into <worktree>/api-test/target/classes/config/<module>.properties
+# no source: the person's one file for the repository, <ADLC_HOME or ~/.adlc>/creds/<repository>.properties
+python -m adlc creds merge --into <worktree>/api-test/target/classes/config/<module>.properties
 python -m adlc creds restore --into <worktree>/api-test/src/main/resources/config/<module>.properties
+
+# at COMMIT_PR: which files moved, which are new, and why each new or edited source file exists, for the PR description
+python -m adlc review-guide --repo <worktree> --base <base_commit> \
+    --out .adlc-work/tasks/<id>/packets/reviewer-guide.md --why .adlc-work/tasks/<id>/packets/reviewer-why.yaml
+
+# review comments on finished work: one review-round task per review, never one task per comment
+# discuss each point with the person first; only the points they agree with are fixed, after they close the discussion
+python -m adlc round add --comment C1 --summary "move the search classes back into masterdata" --class code --source <comment url>
+python -m adlc round agree --comment C1 --fix "move SearchHelper and its 3 callers to io.mosip.masterdata" --why "only masterdata uses them" \
+    --impact "SearchHelperTest moves too" --impact "the same helper in syncdata" --file admin/admin-service/AGENTS.md
+python -m adlc round add --comment C1 --impact "upgrade guide: package renamed"   # another impacted area found later
+python -m adlc round drop --comment C2 --why "the person keeps the shared mapper"       # discussed, not fixed
+python -m adlc round defer --comment C5 --follow-up CONFIG-SPLIT --why "separate files per module"   # agreed, own task
+python -m adlc round list                       # the fix list so far: agreed (fix + why), still under discussion, dropped
+python -m adlc round close --approver "<person>" --reason "discussion done"   # the person: binds the fix list; refused while a point is open
+python -m adlc round plan --write               # after the close: draft packets/IMPLEMENTATION_PLAN.md from the fix list
+python -m adlc exclude add --id <task> --pattern /.adlc/ --approver <person> --reason <why>   # the person: one ignore rule (I164)
+python -m adlc round plan                       # the steps this round runs and their typical minutes, before any work
+python -m adlc round resolve --comment C1 --status fixed --note <commit>
 
 # DSL TestRig: a server the run needs, up before the run and down after it (knowledge/frameworks/dsl-testrig.md)
 python -m adlc service start --name packetcreator --cwd .adlc-work/tasks/<id>/services/packetcreator \
@@ -1875,7 +1923,7 @@ Main fields:
 |---|---|
 | `task_type`, `risk_tier` | selects the template; tier only rises |
 | `current_state`, `resume_state`, `state_history` | where the task is; every applied transition with time and note |
-| `tracker` | the GitHub issue / Jira item: `system`, `key`, `url`, `found_by`, `created_by_adlc`, `confirmed_by`, `linked_at`, or `waived` (approval record); `closure` comment status (MAN-017); `subtasks[]` (kind, key, url, closure) or `subtasks_waived` (MAN-018) |
+| `tracker` | the GitHub issue / Jira item: `system`, `key`, `url`, `found_by`, `created_by_adlc`, `confirmed_by`, `linked_at`, `state` (open or closed), `reopened`; `closure` comment status (MAN-017); `subtasks[]` (kind, key, url, closure) or `subtasks_waived` (MAN-018) |
 | `scope.repositories[]`, `scope.approved_paths` | repos (role, upstream, base branch, PR, `depends_on`, `version_link`) and the file globs the plan allows |
 | `requirements.acceptance_criteria[]` | `id`, `text`, `api`, `code_refs`, `test_ids`, `component_test_ids`, `matrix_row_ids`, `depends_on.task` |
 | `gates[]` | status (`WAIVED` included), rationale, evidence, `checked_at_commit`, `inputs_hash`, `checked_at_commits` when several repos were read. `task-manifest.json.sha256` is rewritten by commands; a hand edit fails MAN-023 |
@@ -2160,7 +2208,7 @@ adlc/
 ├── core/
 │   ├── principles.md            39 rules (18 from the SDET pilot, 21 for the full SDLC)
 │   ├── workflow.yaml            the state machine, guards, forced escalation, linked changes
-│   ├── workflows/               feature · bug-fix · bug-fix-fast · refactor · dependency-upgrade · database-migration · incident · release · test-automation · module-onboarding · documentation · dev-tooling · service-consolidation
+│   ├── workflows/               feature · bug-fix · bug-fix-fast · review-round · refactor · dependency-upgrade · dependency-upgrade-fast · database-migration · incident · release · test-automation · module-onboarding · documentation · dev-tooling · service-consolidation
 │   ├── models.yaml              default model for every state (top / opus); a module overrides one state in its own .adlc/models.yaml
 │   ├── dependency-policy.yaml   removed symbols and end-of-life majors (`adlc practice`)
 │   ├── principles.summary.md    the short form read after INTAKE

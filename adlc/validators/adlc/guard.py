@@ -10,6 +10,7 @@
   GRD-008  Read of a dump file or a file over read_max_bytes
   GRD-009  `gh pr create` / `gh pr edit --title|--body` whose title does not start with the task's tracker key
            (`<KEY>: summary`) or whose body does not link the ticket (URL or key)
+  GRD-024  git commit whose subject does not start with the task's tracker key (`<KEY>: <summary>`)
   GRD-010  git commit whose message carries a `Co-authored-by:` trailer (DCO-003 checks the commits themselves)
   GRD-011  after a shell call, git status shows a path outside scope.approved_paths
   GRD-012  after a shell call, git status shows a sensitive path
@@ -26,6 +27,8 @@
            works in the ADLC Framework checkout is not a task session for it
   GRD-021  the adversarial twin writes product code or an existing test
   GRD-022  a write to a file that exists on the base branch and matches .adlc/module.yaml frozen
+  GRD-024  a source change before IMPLEMENTATION (Write/Edit, or after a shell call); test design states may change tests (B229)
+  GRD-023  an existing test changes (Write/Edit, or a shell script) in a refactor, consolidation or review-round task with no test_change naming it (B222)
 
 The Cursor / Claude adapter runs this from a platform hook so the model cannot skip
 `adlc manifest` and still commit. Exit 0 PASS, 1 FAIL, 2 NOT_RUN.
@@ -41,7 +44,7 @@ import tempfile
 from pathlib import Path
 
 from .change_scope import SENSITIVE, _match
-from .manifest import CORE, check, pr_body_problem, pr_title_problem, transition
+from .manifest import CORE, _approval_live, check, commit_subject_problem, pr_body_problem, pr_title_problem, transition
 from .result import BLOCK, Result
 from .workspace import TERMINAL_OUTCOMES, TERMINAL_STATES, active_manifest, tasks_root
 
@@ -67,14 +70,26 @@ DENY_RULE = {
     "deny_rm": ("GRD-002", "rm -rf outside a temp or scratch folder is refused: use git rm -r for tracked files and show git clean -n to the user"),
     "deny_exclude": ("GRD-004", "editing .gitignore, .git/info/exclude or .git/config changes what evidence and scans see"),
     "deny_manifest": ("GRD-004", "task-manifest.json is written only by adlc commands, not by a shell redirect or script"),
+    "deny_tail_null": ("GRD-023", "`tail -f /dev/null` never exits and leaks a process per call on Git Bash: wait with "
+                                  "`adlc wait --file <log> --until <regex> --timeout <s>`"),
 }
 
 # These stay denied when ADLC=off. Ordinary edits still follow the session switch.
 HARD_STOPS = frozenset({
     "deny_hooks", "deny_force", "deny_destructive", "deny_stash", "deny_delete", "deny_merge", "deny_prod",
 })
+# B195: a key followed by a literal value. A value read from a variable or a command (`$T`, `$(tok)`, `${X}`), a
+# `<placeholder>` or a `***` mask is no secret in the command, so it is not one.
 _SECRET_PRINT = re.compile(
-    r"""(?i)\b(api[_-]?key|password|secret|token|authorization)\b\s*['"]?\s*[:=]"""
+    r"""(?i)\b(api[_-]?key|password|secret|token|authorization)\b\s*['"]?\s*[:=]\s*['"]?"""
+    r"""(?!\s|\$|<|\*{3}|['"]|$|(?:bearer|basic)\s+(?:\$|<))"""
+)
+# B195: in text that `cat`/`tee` writes to a file (a report, a script), only a line shaped like a setting counts:
+# `password=x`, `db.password: x`, `- token: x` at the start of a line. Prose such as "the callback secret: value not
+# read" is a sentence, not a credential (implementation-review-11 was refused twice for it).
+_SECRET_SETTING = re.compile(
+    r"""(?im)^[ \t]*(?:-[ \t]+)?(?:export[ \t]+)?["']?[\w.\[\]-]*(api[_-]?key|password|passwd|secret|token)"""
+    r"""[\w.\[\]-]*["']?[ \t]*[:=][ \t]*["']?(?![ \t]|\$|<|\*{3}|["']|$)\S"""
 )
 _COMMIT_MSG = re.compile(
     r"""(?i)((?:-m|--message)\s+)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)"""
@@ -87,6 +102,15 @@ RAW_SUITE = re.compile(
     r"npm(\.cmd)?\s+t(est)?\b|pytest\b|gradlew?(\.bat)?\s+test\b)",
     re.I,
 )
+# I112: `read -t 5 < <(tail -f /dev/null)` as a sleep. Each call leaves `tail -f /dev/null` running on Git Bash.
+TAIL_NULL = re.compile(r"\btail(\.exe)?\s+(?:-\S+\s+)*?(-[a-z]*f[a-z]*|--follow\S*)\s+(?:-\S+\s+)*/dev/null\b")
+
+# B181: a deploy is a helm/kubectl command that changes a cluster (install, upgrade, apply, ...), read from the code
+# outside quotes, so neither a commit message nor `helm template -f values-live.yaml` is one. The environment word is
+# read with its quotes, so `--kube-context "prod"` is refused too (it slipped through when quotes were dropped).
+PROD_DEPLOY = re.compile(r"(^|[;&|(]|\s)(helm|kubectl)(\.exe)?\s+(?:\S+\s+)*?(install|upgrade|apply|create|delete|"
+                         r"rollout|replace|patch|scale|set|uninstall|rollback|edit|annotate|label)\b")
+
 DUMP_CMD = re.compile(
     r"(^|[\s;&|])(cat|type|less|more|get-content|gc)(\.exe)?\s+",
     re.I,
@@ -184,6 +208,26 @@ OS_CMD = re.compile(r"(?<![\w.\-/\\:@])(?:subst|setx|mklink)(?:\.exe)?(?=\s|$)"
                     r"config|time|view|file|pause|continue)\b")
 
 
+IGNORE_FILE = r"""["']?[^\s;|&"']*(?:\.git/info/exclude|\.git/config|\.gitignore)\b"""
+
+
+def _writes_ignore(low: str) -> bool:
+    """B218: an edit of an ignore file is a write whose target is that file, in the same command segment. A grep of
+    .gitignore with `2>/dev/null`, or a check-ignore next to a redirect to a scratch file, is a read."""
+    for seg in re.split(r"&&|\|\||;|\n", low):
+        if re.search(r"(?<![0-9&])>>?\s*" + IGNORE_FILE, seg) or re.search(r"(?<=\s)[12]?>>?\s*" + IGNORE_FILE, seg):
+            return True
+        if re.search(r"\btee\b(\s+-\S+)*\s+" + IGNORE_FILE, seg):
+            return True
+        if re.search(r"\bsed\s+(-[a-z]*\s+)*-[a-z]*i", seg) and re.search(IGNORE_FILE, seg):
+            return True
+        if re.search(r"\b(set-content|add-content|out-file)\b", seg) and re.search(IGNORE_FILE, seg):
+            return True
+        if re.search(r"\b(cp|mv|copy-item|move-item)\b", seg) and re.search(r"\s" + IGNORE_FILE + r"\s*$", seg.strip() + " "):
+            return True
+    return False
+
+
 def classify_shell(command: str) -> str:
     """Map a shell command to a guard action: deny_*, commit, push, pr, other."""
     text = (command or "").strip()
@@ -192,7 +236,7 @@ def classify_shell(command: str) -> str:
     parts = _segments(_drop_data_heredocs(text))      # a `;` in packet text must not split it from its `cat` (B99)
     if len(parts) > 1:
         rank = ("deny_hooks", "deny_force", "deny_destructive", "deny_delete", "deny_stash", "deny_merge",
-                "deny_prod", "deny_os", "deny_rm", "deny_exclude", "deny_manifest", "deny_dump", "deny_raw_suite",
+                "deny_prod", "deny_os", "deny_rm", "deny_exclude", "deny_manifest", "deny_tail_null", "deny_dump", "deny_raw_suite",
                 "commit", "push", "pr", "pr_edit", "other")
         found = {_classify_one(part, text) for part in parts}
         return next(name for name in rank if name in found)
@@ -209,10 +253,48 @@ REDIRECT_TARGET = re.compile(r"(?:>>|(?:^|(?<=[\s;(]))>|\btee(?:\s+-a)?|set-cont
                              r"(?:-(?:literal)?(?:file)?path\s+)?['\"]?([^\s'\";|&)]+)")
 
 
+def _target_may_be_manifest(target: str, raw: str) -> bool:
+    """B213: `> $D/tin.txt` names tin.txt, never the manifest, whatever $D is; only a bare variable (`$M`, `${M}`,
+    `%M%`) may hold the manifest path, and not when the command itself sets it to something else. ARCH-REVIEW-FIXES
+    was refused `adlc test-integrity --manifest <m> ... > $D/tin.txt` and re-ran without --manifest, losing the 47
+    approved test changes."""
+    if "task-manifest.json" in target:
+        return True
+    if not target.startswith(("$", "%")):
+        return False
+    bare = re.fullmatch(r"\$\{?(\w+)\}?|%(\w+)%", target)
+    if not bare:
+        return False
+    name = bare.group(1) or bare.group(2)
+    set_to = re.findall(rf"(?:^|[\s;&(])(?:export\s+|set\s+)?{name}=(['\"]?)([^\s'\";&|]*)\1", raw)
+    return not set_to or any("task-manifest" in v for _, v in set_to)
+
+
+def _one_line_writes_manifest(raw: str) -> bool:
+    """B238: `sed -i … HANDOFF.md` and, on the next line, `adlc manifest <m> --to DESIGN --apply` were one segment, so
+    the sed counted as a manifest edit. Lines of plain shell are checked one by one; an `adlc` line names the manifest
+    without writing it. Code fed by heredoc, or a quote left open across lines (`python -c "…"`), stays whole: its
+    write and the manifest path may be on different lines."""
+    lines = [l for l in raw.split("\n") if l.strip()]
+    if len(lines) < 2 or HEREDOC_OPEN.search(raw) or any((l.count('"') % 2) or (l.count("'") % 2) for l in lines):
+        return True
+    held = {m.group(1) for m in re.finditer(r"(?:^|[\s;])\$?([a-z_][a-z0-9_]*)\s*=\s*\S*task-manifest\.json", raw)}
+    for line in lines:
+        if re.match(r"^\s*(\S*[/\\])?adlc(\.cmd|\.exe)?\b|^\s*python3?(\.exe)?\s+-m\s+adlc\b", line):
+            continue
+        if held and _writes_manifest(line) and any(re.search(r"\$\{?" + v + r"\b", line) for v in held):
+            return True                                # `sed -i … $M` with M set to the manifest on an earlier line
+        if "task-manifest.json" in line and _writes_manifest(line):
+            return True
+        if _writes_manifest(line) and any(_target_may_be_manifest(t, raw) for t in REDIRECT_TARGET.findall(line)):
+            return True                                # `> $M` with M set to the manifest on an earlier line
+    return False
+
+
 def _writes_manifest(raw: str) -> bool:
     if re.search(MANIFEST_WRITE, raw):
         return True
-    return any("task-manifest.json" in t or t.startswith(("$", "%")) for t in REDIRECT_TARGET.findall(raw))
+    return any(_target_may_be_manifest(t, raw) for t in REDIRECT_TARGET.findall(raw))
 
 
 HEREDOC_OPEN = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
@@ -222,7 +304,12 @@ def _drop_data_heredocs(text: str) -> str:
     """The body of a heredoc fed to `cat` or `tee` is text being written, not a command (B99): a packet that mentions
     task-manifest.json is not a manifest write. The line that opens it stays, so its own redirect target is still read.
     A heredoc fed to python, node, a shell or anything else is code and is kept."""
-    lines, out, i = text.splitlines(), [], 0
+    return _split_data_heredocs(text)[0]
+
+
+def _split_data_heredocs(text: str) -> tuple[str, str]:
+    """`_drop_data_heredocs`, plus the dropped bodies (B195: they are still read for setting-shaped secrets)."""
+    lines, out, bodies, i = text.splitlines(), [], [], 0
     while i < len(lines):
         line = lines[i]
         out.append(line)
@@ -233,13 +320,14 @@ def _drop_data_heredocs(text: str) -> str:
             end = m.group(2)
             j = i + 1
             while j < len(lines) and lines[j].strip() != end:
+                bodies.append(lines[j])
                 j += 1
             if j < len(lines):
                 out.append(lines[j])
             i = j + 1
             continue
         i += 1
-    return "\n".join(out)
+    return "\n".join(out), "\n".join(bodies)
 
 
 SCRATCH_DIR = re.compile(r"(^|[/\\])(tmp|temp|scratchpad)([/\\]|$)", re.I)
@@ -290,9 +378,29 @@ def _git_calls(low: str) -> str:
     return "\n".join(m.group(0) for m in GIT_CALL.finditer(low))
 
 
+def _rm_rf(low: str) -> bool:
+    """`rm` with both a recursive and a force option. B192: the options are words of the rm command itself; before,
+    any `-...r` and `-...f` in the line counted, so `git rm admin/admin-service/.../META-INF/MANIFEST.MF` (`-service`,
+    `-inf`) and `git rm -f <file>` were refused as `rm -rf`. `git rm` removes tracked files only, which HEAD still
+    holds, and is the way the deny message itself points to."""
+    for seg in re.split(r"[;&|\n]+", low):
+        words = [w.strip("\"'`()") for w in seg.split()]
+        at = next((i for i, w in enumerate(words) if w in ("rm", "rm.exe", "/bin/rm", "/usr/bin/rm")
+                   and "git" not in words[:i]), None)      # `git [-C dir] rm` is git; `bash -c "rm -rf x"` is not
+        if at is None:
+            continue
+        opts = [w for w in words[at + 1:] if w.startswith("-") and not w.startswith("--")]
+        longs = [w for w in words[at + 1:] if w.startswith("--")]
+        recursive = any("r" in w[1:] for w in opts) or "--recursive" in longs
+        force = any("f" in w[1:] for w in opts) or "--force" in longs
+        if recursive and force:
+            return True
+    return False
+
+
 def _classify_one(text: str, context: str = "") -> str:
     raw = _drop_data_heredocs(text).lower()
-    if "task-manifest.json" in raw and _writes_manifest(raw):
+    if "task-manifest.json" in raw and _writes_manifest(raw) and _one_line_writes_manifest(raw):
         return "deny_manifest"
     low = _code_only(text).lower()
     if re.search(r"(^|[\s;&|])(python(\.exe)?\s+-m\s+)?adlc(\.py)?\s+(change-scope|test-integrity)\b", low):
@@ -316,7 +424,9 @@ def _classify_one(text: str, context: str = "") -> str:
             return "deny_delete"
     if re.search(r"\bgh(\.exe)?\s+pr\s+merge\b", low):
         return "deny_merge"
-    if re.search(r"\b(helm|kubectl)\b", low) and re.search(r"\b(prod|production|live)\b", low):
+    if TAIL_NULL.search(raw):
+        return "deny_tail_null"
+    if PROD_DEPLOY.search(low) and re.search(r"\b(prod|production|live)\b", raw):
         return "deny_prod"
     if not _adlc_wrapped(low):
         if DUMP_CMD.search(low) and DUMP_NAME.search(low):
@@ -325,11 +435,10 @@ def _classify_one(text: str, context: str = "") -> str:
             return "deny_raw_suite"
     if OS_CMD.search(low) or ("executionpolicy" in low and "bypass" in low):
         return "deny_os"
-    if ((re.search(r"(^|[\s;&|])rm(\.exe)?\s+", low) and re.search(r"-[a-z]*r", low) and re.search(r"-[a-z]*f|--force\b", low))
-            or (re.search(r"\bremove-item\b", low) and "recurse" in low and "force" in low)) and not _rm_only_scratch(text, context):
+    if (_rm_rf(low) or (re.search(r"\bremove-item\b", low) and "recurse" in low and "force" in low)) \
+            and not _rm_only_scratch(text, context):
         return "deny_rm"
-    if re.search(r"(\.git/info/exclude|\.git/config|(^|[\s/])\.gitignore)\b", low) and re.search(
-            r"(>>|>|tee\b|sed\s+-[a-z]*i|set-content|add-content|out-file)", low):
+    if _writes_ignore(low):
         return "deny_exclude"
     if git and re.search(r"\bcommit\b", low):
         return "commit"
@@ -378,9 +487,66 @@ def pr_body(command: str) -> str | None:
         return None
 
 
+_COMMIT_AT = re.compile(r"(?i)\bgit(?:\.exe)?['\"]?\s[^\n;|&]*?\bcommit(?=\s|$)")
+_MSG_FLAG = re.compile(r"""(?:^|\s)(?:-[a-zA-Z]*m|--message)(?:\s+|=|(?=["'$@]))""")
+_FILE_FLAG = re.compile(r"(?:^|\s)(?:-[a-zA-Z]*F|--file)(?:\s+|=)")
+_KEEPS_MSG = re.compile(r"(?:^|\s)(?:--no-edit|--fixup|--squash|-C|--reuse-message)(?=[\s=]|$)")
+_HEREDOC_OPEN = re.compile(r"""<<-?\s*\\?(['"]?)\w+\1[^\n]*\n""")
+_CAT_HEREDOC = re.compile(r"""["']?\$\(\s*cat\s+<<-?\s*\\?(['"]?)\w+\1[^\n]*\n""")
+
+
+def commit_subject(command: str) -> str | None:
+    """The subject of the first `git commit` in the command, or None when it cannot be read from the command."""
+    at = _COMMIT_AT.search(command)
+    tail = command[at.end():] if at else command
+    msg, file = _MSG_FLAG.search(tail), _FILE_FLAG.search(tail)
+    if file and (not msg or file.start() < msg.start()):
+        rest = tail[file.end():]
+        if re.match(r"-(?:\s|$)", rest):
+            doc = _HEREDOC_OPEN.search(rest)
+            return _first_line(rest[doc.end():]) if doc else None
+        name = re.match(r"""(?:"([^"]+)"|'([^']+)'|(\S+))""", rest)
+        path = next((g for g in name.groups() if g), "") if name else ""
+        if os.name == "nt":                                # Git Bash writes /d/x for d:/x
+            path = re.sub(r"^/([a-zA-Z])/", r"\1:/", path)
+        try:
+            return _first_line(Path(path).read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError):
+            return None
+    if not msg:
+        return None
+    rest = tail[msg.end():]
+    opened = _CAT_HEREDOC.match(rest) or re.match(r"""@["']\r?\n""", rest)
+    if opened:
+        return _first_line(rest[opened.end():])
+    quoted = re.match(r"""\$?(["'])""", rest)
+    if quoted:
+        body = rest[quoted.end():]
+        end = re.search(r"(?<!\\)" + quoted.group(1), body)
+        return _first_line(body[:end.start()] if end else body)
+    return rest.split(None, 1)[0] if rest.split() else None
+
+
+def _first_line(text: str) -> str | None:
+    return next((line.strip() for line in text.splitlines() if line.strip()), None)
+
+
+def commit_segment(command: str) -> str:
+    """B233: the `git commit` part of a compound command. REVIEW-ROUND-3 ran `git commit -q -F msg.txt; ...; git status
+    -sb`, and the `-sb` of git status counted as the commit's sign-off."""
+    for part in re.split(r"&&|\|\||;|\||\n", command):
+        words = part.split()
+        if "git" in words and "commit" in words[words.index("git"):]:
+            return part
+    return command
+
+
 def has_signoff(command: str) -> bool:
+    command = commit_segment(command)
     if re.search(r"(^|\s)--signoff(\s|$)", command):
         return True
+    if re.search(r"^Signed-off-by: .+<.+>", _message_file_text(command, os.environ.get("CLAUDE_PROJECT_DIR")), re.M):
+        return True                       # the message file carries the sign-off line `-s` would add
     for tok in command.split():
         if tok in ("-s", "--signoff"):
             return True
@@ -413,19 +579,60 @@ PERSON_DECISION = re.compile(
 _DECISION_VERBS = (
     (re.compile(r"^decide\b(?=.*\s--apply\b)", re.S), "decide --apply"),
     (re.compile(r"^approval\s+add\b"), "approval add"),
+    (re.compile(r"^approval\s+remove\b"), "approval remove"),
+    (re.compile(r"^approval\s+batch\b"), "approval batch"),
+    (re.compile(r"^budget\s+set\b"), "budget set"),
     (re.compile(r"^tracker\s+(?:link|waive)\b"), "tracker link/waive"),
     (re.compile(r"^limitation\s+add\b"), "limitation add"),
     (re.compile(r"^regression-decision\b"), "regression-decision"),
     (re.compile(r"^decision\s+(?:add|reopen)\b"), "decision add/reopen"),
     (re.compile(r"^ac\s+amend\b"), "ac amend"),
+    (re.compile(r"^round\s+close\b"), "round close"),
+    (re.compile(r"^exclude\s+add\b"), "exclude add"),
 )
 
 
-_ANY_VERB = re.compile(r"(?:^|[\s'\"])(decide\s[^\n;|&]*--apply\b|approval\s+add\b|tracker\s+(?:link|waive)\b"
-                       r"|limitation\s+add\b|regression-decision\b|decision\s+(?:add|reopen)\b|ac\s+amend\b)")
+_ANY_VERB = re.compile(r"(?:^|[\s'\"])(decide\s[^\n;|&]*--apply\b|approval\s+(?:add|remove|batch)\b|budget\s+set\b|tracker\s+(?:link|waive)\b"
+                       r"|limitation\s+add\b|regression-decision\b|decision\s+(?:add|reopen)\b|ac\s+amend\b|round\s+close\b)")
 
 
 _HELP = re.compile(r"(?:^|\s)(?:-h|--help)(?=\s|$)")
+
+
+_ECHO_ARG = re.compile(r"""(?i)(\b(?:echo|printf|write-output|write-host)\b(?:\s+-\S+)*(?:\s+(?:"[^"]*"|'[^']*'))*\s+)("[^"]*"|'[^']*')""")
+
+
+_GUARD_ARG = re.compile(r"""(?i)(\badlc(?:\.cmd|\.exe)?['"]?\s+guard\b(?:\s+--?[\w-]+(?:\s+[^\s'"-]\S*)?)*?\s+--(?:shell|write|read)\s+)("[^"]*"|'[^']*')""")
+
+
+def _drop_guard_text(text: str) -> str:
+    """B224: `adlc guard --shell '<line>'` checks a line without running it; its argument is text, not a decision."""
+    def blank(m: re.Match) -> str:
+        arg = m.group(2)
+        if arg.startswith('"') and ("$(" in arg or "`" in arg):
+            return m.group(0)
+        return m.group(1) + "''"
+    return _GUARD_ARG.sub(blank, text)
+
+
+def _drop_echo_text(text: str) -> str:
+    """B221: `echo "adlc approval add ..." > batch.txt` writes the person's lines to a file; it records nothing, and
+    asking the person to allow it looked like recording approvals. A quoted echo/printf argument is text, unless it
+    runs a command itself ($(...) or a backtick inside double quotes)."""
+    if re.search(r"(?i)\|\s*(?:bash|sh|zsh|dash|pwsh|powershell|cmd|iex|invoke-expression|xargs|python3?)\b"
+                 r"|\b(?:eval|source|invoke-expression|iex)\b|(^|\s)\.\s", text):
+        return text                       # the echoed text is run: still the person's decision
+    def blank(m: re.Match) -> str:
+        arg = m.group(2)
+        if arg.startswith('"') and ("$(" in arg or "`" in arg):
+            return m.group(0)
+        return m.group(1) + "''"
+    for _ in range(20):
+        new = _ECHO_ARG.sub(blank, text)
+        if new == text:
+            return text
+        text = new
+    return text
 
 
 def person_decision(command: str) -> str:
@@ -435,7 +642,7 @@ def person_decision(command: str) -> str:
     and runs the verb through a variable (PowerShell `& $c decide ... --apply`) counts as well: asking once too often
     costs the person a click, missing one records a decision nobody made.
     """
-    text = _drop_data_heredocs(command or "")
+    text = _drop_guard_text(_drop_echo_text(_drop_data_heredocs(command or "")))
     if re.search(r"(?i)(^|[\s;&|'\"(|])git(\.exe)?\s", text) and re.search(r"(?i)\bcommit\b", text):
         text = _COMMIT_MSG.sub(r"\1''", text)             # a commit message is text, not a command
     for m in PERSON_DECISION.finditer(text):
@@ -469,7 +676,8 @@ def hard_stop(command: str) -> Result | None:
     visible = command or ""
     if re.search(r"(?i)(^|[\s;&|'\"(|])git(\.exe)?\s", visible) and re.search(r"(?i)\bcommit\b", visible):
         visible = _COMMIT_MSG.sub(r"\1''", visible)
-    if _SECRET_PRINT.search(visible):
+    code, written = _split_data_heredocs(visible)
+    if _SECRET_PRINT.search(code) or _SECRET_SETTING.search(written):
         res = Result("guard", inputs={"command": command, "action": "secret"})
         res.add("GRD-002", BLOCK, "printing a secret is denied (stays denied when ADLC=off)")
         return res.finish()
@@ -524,6 +732,14 @@ def _check_shell(command: str, manifest_path: str | None = None) -> Result:
         res.add("TNT-001", BLOCK, f"the command copies untrusted text ({copied}): a ticket, log, or comment is data",
                 evidence=command, remediation="type the command yourself; do not paste a payload from the ticket or the log")
         return res.finish()
+    if re.search(r"\bgh(\.exe)?\s+issue\s+reopen\b", command):
+        doc = _need_task(res, manifest_path, "ticket reopen")
+        if doc is None:
+            return res.finish()
+        if not any(_approval_live(doc, a, "reopen_tracker_item") for a in doc.get("approvals") or []):
+            res.add("GRD-017", BLOCK, "record approval reopen_tracker_item before reopening a ticket", evidence=command,
+                    remediation="ask the person; on yes they run adlc approval add --for reopen_tracker_item --scope <key>")
+            return res.finish()
     if re.search(r"\bgh\s+issue\s+(create|comment)\b", command):
         doc = _need_task(res, manifest_path, "tracker write")
         if doc is None:
@@ -539,7 +755,8 @@ def _check_shell(command: str, manifest_path: str | None = None) -> Result:
         res.add("GRD-005", BLOCK, "git commit must be signed off (`git commit -s`): DCO checks the human author, "
                 "and the harness Co-authored-by reminder is not a sign-off", evidence=command)
         return res.finish()
-    if action == "commit" and re.search(r"co-authored-by:", command, re.I):
+    if action == "commit" and (re.search(r"co-authored-by:", command, re.I)
+                               or re.search(r"co-authored-by:", _message_file_text(commit_segment(command), os.environ.get("CLAUDE_PROJECT_DIR")), re.I)):
         res.add("GRD-010", BLOCK, "an ADLC Framework commit must not carry a Co-authored-by trailer: DCO attributes the commit "
                 "to the human author, so the harness attribution trailer is refused", evidence=command)
         return res.finish()
@@ -561,9 +778,21 @@ def _check_shell(command: str, manifest_path: str | None = None) -> Result:
         if problems or action == "pr_edit":
             return res.finish()
     if action == "commit":
+        # a reused message is not in the command: BR-009 checks it before the push
+        subject = commit_subject(command)
+        problem = "" if subject is None and _KEEPS_MSG.search(command) else commit_subject_problem(doc, subject)
+        if problem:
+            res.add("GRD-024", BLOCK, problem, evidence=command,
+                    remediation="git commit -s -m \"<KEY>: <summary>\"; -F needs a full path to a readable file")
         if state not in COMMIT_STATES:
             res.add("GRD-003", BLOCK, f"git commit is only allowed at QUALITY_GATE or COMMIT_PR, not {state}",
                     remediation="finish reviews, system tests and quality_gate; then adlc manifest --to COMMIT_PR")
+            return res.finish()
+        also = {_classify_one(p, command) for p in _segments(_drop_data_heredocs(command))} & {"push", "pr"}
+        if also:                                     # the whole line was judged as a commit, so its push met no gate
+            res.add("GRD-003", BLOCK, "commit and push / PR in one command: dco and branch_scope have to read the new "
+                    "commit before it is pushed", evidence=command,
+                    remediation="commit first; then `adlc manifest <m> --to PR_CLOSEOUT --apply` and push in the next command")
             return res.finish()
         gate = transition(manifest_path, "COMMIT_PR") if state == "QUALITY_GATE" else check(manifest_path)
         return _merge(res, gate, "commit refused until COMMIT_PR gates pass")
@@ -647,6 +876,95 @@ def _git_top(start: Path) -> Path | None:
     return Path(r.stdout.strip()).resolve() if r.returncode == 0 and r.stdout.strip() else None
 
 
+TEST_DESIGN_STATES = {"TESTCASE_DESIGN", "TESTCASE_REVIEW"}
+
+
+def pre_code(doc: dict, rel: str, template: dict | None = None) -> str:
+    """B229: '' or why a change to `rel` (repository-relative) comes before its time. CONFIG-FILES-SPLIT edited 13
+    classes at INTAKE and REVIEW-ROUND-3 removed headers in 573 files at INPUT_VALIDATION; nothing refused them, so the
+    analysis, design and plan the person approves came after the code. Before IMPLEMENTATION on the task's path only
+    the task folder and `.adlc/` change; in test design states, tests too. A caller with many paths passes `template`."""
+    if template is None:
+        from .manifest import load_template
+        template = load_template(doc.get("task_type")) or {}
+    path = template.get("path") or []
+    state = doc.get("current_state") or ""
+    if "IMPLEMENTATION" not in path or state not in path or path.index(state) >= path.index("IMPLEMENTATION"):
+        return ""
+    rel = rel.replace("\\", "/")
+    if rel.startswith((".adlc-work/", ".adlc/")) or rel in (".adlc-work", ".adlc"):
+        return ""
+    if state in TEST_DESIGN_STATES and test_path(rel):
+        return ""
+    return (f"the task is at {state}: source changes start at IMPLEMENTATION, after the plan the person approves "
+            "(`adlc manifest <m> --next` lists what is left; changes already made stay: catch the task up, "
+            "orchestrator.md 'work was done ahead of its state')")
+
+
+TEST_FREEZE_TYPES = {"refactor", "service-consolidation", "review-round"}
+
+
+def _message_file_text(command: str, cwd: str | None = None) -> str:
+    """B233: the text of a `git commit -F <file>` / `--file=<file>` message. REVIEW-ROUND-3 wrote its message, with a
+    Co-Authored-By trailer, to a scratch file and committed with -F, so GRD-010, which read only the command, let it
+    through."""
+    import shlex
+    try:
+        words = shlex.split(command, posix=True)
+    except ValueError:
+        words = command.split()
+    out = []
+    for i, w in enumerate(words):
+        path = ""
+        if w in ("-F", "--file") and i + 1 < len(words):
+            path = words[i + 1]
+        elif w.startswith("--file="):
+            path = w.split("=", 1)[1]
+        elif w.startswith("-F") and len(w) > 2 and not w.startswith("--"):
+            path = w[2:]
+        if path and path != "-":
+            f = Path(path) if Path(path).is_absolute() or not cwd else Path(cwd) / path
+            try:
+                out.append(f.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                pass
+    return "\n".join(out)
+
+
+def _test_comment_only(repo: str, old: str, new: str) -> bool:
+    try:
+        before = subprocess.run(["git", "-C", repo, "show", f"HEAD:{old}"], capture_output=True, timeout=15)
+        if before.returncode != 0:
+            return False
+        after = (Path(repo) / new).read_text(encoding="utf-8", errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    from .test_integrity import _comment_only
+    return _comment_only(before.stdout.decode("utf-8", "replace"), after, new)
+
+
+def unapproved_test_edit(doc: dict, rel: str, repo: str = "", source: str = "") -> str:
+    """B222: an existing test in a behaviour-preserving or review-round task changes only under a test_change naming
+    it. The Write/Edit target and, after a shell call, every modified tracked test file are checked, so a script that
+    rewrites a test (python - <<EOF ... open(p,'w')) is stopped at once, not at the gate."""
+    if (doc.get("task_type") or "") not in TEST_FREEZE_TYPES or not test_path(rel):
+        return ""
+    rel = rel.replace("\\", "/")
+    names = [n for n in (rel, (source or "").replace("\\", "/")) if n]     # a renamed test counts under its old name
+    for rec in doc.get("approvals") or []:
+        if rec.get("action") != "test_change" or not rec.get("approver") or rec.get("removed_at"):
+            continue
+        scope = str(rec.get("scope") or "").replace("\\", "/")
+        for n in names:
+            if scope == n or scope.endswith("/" + n) or n.endswith("/" + scope) or scope == n.rsplit("/", 1)[-1]:
+                return ""
+    if repo and _test_comment_only(repo, source or rel, rel):
+        return ""                                  # wording in comments only (the gate treats it the same way)
+    tid = doc.get("task_id") or "<task>"
+    return (f"{rel} is an existing test and no test_change names it: the person approves the change first "
+            f"(adlc approval add --id {tid} --for test_change --target {rel} --approver \"<person>\" --reason \"<why>\")")
+
+
 def test_path(rel: str) -> bool:
     """A file the adversarial twin is allowed to add. Product source is everything else."""
     text = rel.replace("\\", "/")
@@ -699,6 +1017,7 @@ def _shell_writes_adlc(command: str) -> str:
         r = root.as_posix()
         if len(r) > 2 and r[1] == ":":
             forms.add(f"/{r[0].lower()}{r[2:]}")              # Git Bash: D:/x -> /d/x
+        scripts = _script_texts(command)
         for form in forms:
             esc = re.escape(form)
             if re.search(_WRITE_INTO + esc, text, re.I):
@@ -707,7 +1026,46 @@ def _shell_writes_adlc(command: str) -> str:
                 if re.search(esc, part, re.I) and (re.search(r"\bsed\b.*\s-[a-zA-Z]*i\b", part)
                                                    or re.search(r"(^|\s)(cp|mv|Copy-Item|Move-Item)\s", part)):
                     return form
+            # B183: the same session changed ADLC through `python fix.py` / `python - <<EOF` and made a branch there.
+            named = re.sub(r"(" + esc + r"/bin/adlc(\.cmd)?\b|\b(cd|pushd|Set-Location)\s+['\"]?" + esc
+                           + r"(/validators)?/?(?=['\"]?(\s|$)))", " ", text, flags=re.I)   # running adlc is not a write
+            # B239: ADLC's bin folder in a PATH list (`export PATH="<root>/bin:$PATH"`) runs adlc too; SPLIT-HOTLIST was
+            # refused for that plus a python heredoc that rewrote its own DESIGN.md
+            named = re.sub(esc + r"/bin/?(?=[:;'\"]|\s|$)", " ", named, flags=re.I)
+            if re.search(esc, named, re.I) and INTERPRETER.search(text) and CODE_WRITE.search(named):
+                return form
+            inside = False
+            for part in re.split(r"\|\||&&|[;|\n]", text):
+                if re.search(r"(^|\s)(cd|pushd|Set-Location)\s+['\"]?" + esc, part, re.I):
+                    inside = True
+                elif re.search(r"(^|\s)(cd|pushd|Set-Location)\s", part, re.I):
+                    inside = False
+                if GIT_CHANGE.search(part) and (inside or re.search(r"\bgit\s+-C\s+['\"]?" + esc, part, re.I)):
+                    return form
+            for body in scripts:
+                if re.search(esc, body, re.I) and (CODE_WRITE.search(body) or GIT_CHANGE.search(body)):
+                    return form
     return ""
+
+
+# B183: what changes files or the repository when it runs: a write call in a script, or a git command that moves HEAD,
+# makes a branch, or writes a commit or patch. Read-only git (status, log, diff, show) is not here.
+CODE_WRITE = re.compile(r"(open\s*\([^)]*['\"][rb]*[wax+]|\.write_text\s*\(|\.write_bytes\s*\(|\.write\s*\(|shutil\.(copy|move)"
+                        r"|os\.(replace|rename|remove)|Set-Content|Out-File|writeFileSync|fs\.write)", re.I)
+GIT_CHANGE = re.compile(r"\bgit\b[^;&|\n]*?\s(checkout\s+-[bB]|switch\s+-[cC]|branch\s+(?!-)[\w./-]+|commit|apply|am|"
+                        r"cherry-pick|merge|rebase|reset|restore|revert|worktree\s+add|checkout\s+(?!--?\s)\S+)\b")
+INTERPRETER = re.compile(r"(^|[\s;&|(])(python3?|py|node|pwsh|powershell|ruby|perl)(\.exe)?\s", re.I)
+
+
+def _script_texts(command: str) -> list[str]:
+    """The text of each script file the command runs (`python fix.py`, `bash x.sh`), normalised to forward slashes."""
+    out = []
+    for word in re.findall(r"""['"]?([^\s'";|&]+\.(?:py|ps1|sh|js|rb|pl))['"]?""", command):
+        try:
+            out.append(Path(word).read_text(encoding="utf-8", errors="replace").replace("\\", "/"))
+        except OSError:
+            continue
+    return out
 
 
 SOURCE_PATH = r"(?i)(src/|[/\\]test[/\\]|test/)"
@@ -798,11 +1156,11 @@ def post_shell(manifest_path: str, cwd: str | None = None) -> Result:
         res.add("GRD-001", BLOCK, f"cannot read task manifest: {e}")
         return res.finish()
     approved = (doc.get("scope") or {}).get("approved_paths") or []
-    grants = [a for a in doc.get("approvals") or [] if a.get("action") == "scope_change"
-              and all(a.get(k) for k in ("approver", "reason", "scope", "timestamp"))]
+    from .change_scope import scope_grants
+    grants = scope_grants(doc)                     # scope_change items and the approved plan's named areas (I127)
 
     def granted(path: str) -> bool:
-        return any(_match(path, g) for a in grants for g in str(a.get("scope", "")).replace(",", " ").split())
+        return any(_match(path, g) for _, g in grants)
 
     seen_file = Path(manifest_path).with_name(".guard-post-seen")
     try:
@@ -810,13 +1168,34 @@ def post_shell(manifest_path: str, cwd: str | None = None) -> Result:
     except OSError:
         seen = set()
     now: set[str] = set()
+    from .brief import frozen_globs, frozen_reason
+    from .manifest import load_template
+    template = load_template(doc.get("task_type")) or {}
     for entry in (doc.get("scope") or {}).get("repositories") or []:
         repo = entry.get("path") or ""
         if not repo or not Path(repo).is_dir():
             continue
-        for code, path in _porcelain(repo):
-            from .brief import frozen_reason
-            why = frozen_reason(doc, repo, path)
+        rows = _porcelain(repo)
+        # Read once, not per path: with 2,478 changed files the hook ran past its 30 s limit and reported nothing.
+        globs = frozen_globs(repo) if rows else []
+        renamed, sources = {}, set()                   # B222: a rename is judged on its new path, with its old name
+        for i in range(len(rows) - 1):
+            if "R" in rows[i][0] and rows[i][0] == rows[i + 1][0] and rows[i][1] not in renamed:
+                renamed[rows[i + 1][1]] = rows[i][1]
+                sources.add(rows[i][1])
+        early_paths = [p for _, p in rows if p not in sources and pre_code(doc, p, template)]
+        codes = dict((p, c) for c, p in rows)
+        keys = {p: f"GRD-024|{_change_kind(codes[p])}|{p}" for p in early_paths}
+        now.update(keys.values())
+        fresh = [p for p in early_paths if keys[p] not in seen]     # each early change is reported once
+        if fresh:
+            res.add("GRD-024", BLOCK, f"{len(fresh)} file(s) changed in {Path(repo).name} before "
+                        f"IMPLEMENTATION: {', '.join(fresh[:8])}" + (" ..." if len(fresh) > 8 else "")
+                        + "; " + pre_code(doc, fresh[0], template).split(": ", 1)[-1], path=fresh[0],
+                        remediation="stop editing; finish the analysis, design and plan, and show the person the "
+                                    "changes already made before they are kept")
+        for code, path in rows:
+            why = frozen_reason(doc, repo, path, globs)
             if why:
                 rule, msg = "GRD-022", why
                 key = f"{rule}|{_change_kind(code)}|{path}"
@@ -826,6 +1205,16 @@ def post_shell(manifest_path: str, cwd: str | None = None) -> Result:
                             remediation="leave the base file; a new file on this branch is free. "
                                         "A person records an exception on gate frozen_file whose scope names the path")
                 continue
+            kind_code = code.strip()
+            if ("M" in kind_code or "R" in kind_code) and path not in sources:
+                why = unapproved_test_edit(doc, path, repo, renamed.get(path, ""))
+                if why:
+                    key = f"GRD-023|{_change_kind(code)}|{path}"
+                    now.add(key)
+                    if key not in seen:
+                        res.add("GRD-023", BLOCK, why, path=path,
+                                remediation="restore it (git checkout -- <file>) until the person approves the test_change")
+                    continue
             if granted(path):                      # a recorded scope_change names it (B80)
                 continue
             if os.environ.get("ADLC_ROLE") == "adversarial-twin":
@@ -933,15 +1322,24 @@ def _check_write(path: str, manifest_path: str | None = None, cwd: str | None = 
                 remediation="leave the base file; a new file on this branch is free. "
                             "A person records an exception on gate frozen_file whose scope names the path")
         return res.finish()
+    early = pre_code(doc, frozen_rel) if frozen_rel and repo is not None else ""
+    if early:
+        res.add("GRD-024", BLOCK, f"{rel}: {early}", path=rel)
+        return res.finish()
+    if frozen_rel and target.is_file():
+        why = unapproved_test_edit(doc, frozen_rel)          # B222: an existing test, no test_change (an Edit is
+        # judged before it lands, so a comment-only Edit is not told apart here; the person approves or the shell path)
+        if why:
+            res.add("GRD-023", BLOCK, why, path=rel)
+            return res.finish()
     approved = doc.get("scope", {}).get("approved_paths") or []
-    grants = [a for a in doc.get("approvals", []) if a.get("action") == "scope_change"
-              and all(a.get(k) for k in ("approver", "reason", "scope", "timestamp"))]
+    from .change_scope import scope_grants
+    grants = scope_grants(doc)                     # scope_change items and the approved plan's named areas (I127)
 
     def granted(item: str) -> str | None:
-        for a in grants:
-            for g in str(a.get("scope", "")).replace(",", " ").split():
-                if _match(item, g):
-                    return a["approver"]
+        for who, g in grants:
+            if _match(item, g):
+                return who
         return None
 
     if not approved:

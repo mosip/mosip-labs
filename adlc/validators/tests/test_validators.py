@@ -434,10 +434,16 @@ def test_tools_manifest_has_enable_steps_and_checker_runs(monkeypatch):
 
 def test_linked_change_module_plus_commons(tmp_path):
     """A module change that needs an apitest-commons change: per-repo approvals, gates, PR order, version link."""
+    heads = {}
+    for name in ("p", "c"):                        # MAN-020 reads each checkout's HEAD before a push
+        (tmp_path / name).mkdir()
+        git(tmp_path / name, "init", "-q")
+        git(tmp_path / name, "-c", "user.name=T", "-c", "user.email=t@example.org", "commit", "-q", "-s", "--allow-empty", "-m", "x")
+        heads[name] = git(tmp_path / name, "rev-parse", "HEAD").strip()
     repos = [
-        {"name": "pre-registration", "path": "p", "role": "primary", "upstream_repo": "mosip/pre-registration",
+        {"name": "pre-registration", "path": str(tmp_path / "p"), "role": "primary", "upstream_repo": "mosip/pre-registration",
          "branch": "sdet/X", "depends_on": ["mosip-functional-tests"], "pull_request": "https://x/pr/2"},
-        {"name": "mosip-functional-tests", "path": "c", "role": "dependency", "upstream_repo": "mosip/mosip-functional-tests",
+        {"name": "mosip-functional-tests", "path": str(tmp_path / "c"), "role": "dependency", "upstream_repo": "mosip/mosip-functional-tests",
          "branch": "sdet/X-commons"}]
     doc = base_manifest(current_state="COMMIT_PR", repair={"attempt_count": 0, "attempt_history": []},
                         scope={"module": "prereg", "repositories": repos},
@@ -448,7 +454,8 @@ def test_linked_change_module_plus_commons(tmp_path):
     assert {"MAN-006", "MAN-007", "MAN-008", "MAN-009"} <= ids          # commons not approved/gated/PR'd/linked
     doc["approvals"].append({"action": "base_branch", "approver": "u", "reason": "r", "scope": "mosip/mosip-functional-tests develop", "timestamp": "t"})
     repos[1].update(version_link="pom apitest-commons 1.6.0 -> 1.6.1-SNAPSHOT", pull_request="https://x/pr/1")
-    doc["gates"] += [{"gate": f"{g}:{n}", "status": "PASS"} for n in ("pre-registration", "mosip-functional-tests") for g in ("branch_scope", "dco")]
+    doc["gates"] += [{"gate": f"{g}:{n}", "status": "PASS", "checked_at_commit": heads[p]}
+                     for n, p in (("pre-registration", "p"), ("mosip-functional-tests", "c")) for g in ("branch_scope", "dco")]
     assert manifest.transition(write(tmp_path, doc), "PR_CLOSEOUT").status == "PASS"
 
 
@@ -494,3 +501,26 @@ def test_approval_that_covers_nothing_warns_with_the_reported_target(repo, tmp_p
     warns = [f for f in res.findings if f.rule_id == "EXP-012"]
     assert res.status == "FAIL" and len(warns) == 1          # the ROB approval is not this validator's
     assert "demo/Create/Create.yml::Demo_Create_All_Valid_Smoke_sid" in warns[0].message
+
+
+def test_a_deleted_suite_file_is_a_warning_not_a_crash(repo):                                 # B225
+    (repo / "api-test/testNgXmlFiles/demoSuite.xml").unlink()
+    res = testcase.run(module(repo))                    # no FileNotFoundError; its cases are then unwired, as they are
+    assert "SUITE-001" in {f.rule_id for f in res.findings} and res.status in ("PASS", "FAIL")
+
+
+def test_a_folder_target_covers_a_folder_removed_wholly_only(repo, tmp_path):                 # B226
+    import shutil
+    from adlc import expected_diff
+    shutil.rmtree(repo / "api-test/src/main/resources/demo/Create")
+    res = expected_diff.run(module(repo), "HEAD")
+    assert "EXP-013" in {f.rule_id for f in res.findings}
+    appr = tmp_path / "approvals.yaml"
+    appr.write_text("approvals:\n"
+                    "  - {rule_id: EXP-005, target: demo/Create/, approver: Mohanachandran S, reason: C2}\n"
+                    "  - {rule_id: EXP-007, target: demo/Create/, approver: Mohanachandran S, reason: C2}\n",
+                    encoding="utf-8")
+    assert expected_diff.run(module(repo), "HEAD", str(appr)).status == "PASS"
+    appr.write_text("approvals:\n  - {rule_id: EXP-005, target: demo/, approver: Mohanachandran S, reason: x}\n",
+                    encoding="utf-8")                   # demo/ still has Get: a live folder is not covered
+    assert expected_diff.run(module(repo), "HEAD", str(appr)).status == "FAIL"

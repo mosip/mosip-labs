@@ -22,6 +22,8 @@
   TSK-011  new: a --repo is not a git checkout, or no clone at all (the task would land in the plugin cache)   BLOCK
   TSK-012  close: record final_report_ref (--report), remove clean task worktrees, apply FINAL_REPORT -> DONE
   TSK-013  activate: another open task shares this checkout and has uncommitted changes in its scope         BLOCK
+  TSK-014  status: this linked worktree enables no ADLC plugin, so no ADLC hook runs in it (B237)           WARN
+  TSK-015  another open task shares this task's ticket or base and its paths (I194)                      WARN
            (a dirty path that task's approved_paths or scope_change grants cover and this task's do not;
            a task with no approved_paths covers every path)
 
@@ -46,7 +48,8 @@ ID_RX = re.compile(r"^[A-Za-z0-9._-]+$")
 KNOWN_TYPES = (
     "feature", "bug-fix", "refactor", "dependency-upgrade", "database-migration",
     "incident", "release", "test-automation", "module-onboarding", "documentation",
-    "dev-tooling", "bug-fix-fast", "service-consolidation",
+    "dev-tooling", "bug-fix-fast", "service-consolidation", "review-round",
+    "dependency-upgrade-fast",
 )
 
 
@@ -77,7 +80,7 @@ def skeleton(task_id: str, task_type: str) -> dict:
         "gates": [],
         "approvals": [],
         "evidence_refs": [],
-        "tracker": {},                      # INPUT_VALIDATION: linked, created on approval, or waived (MAN-017)
+        "tracker": {},                      # INPUT_VALIDATION: linked, or created on approval (MAN-017)
         "github": {"issue": None, "subtasks": [], "pull_request": None},
     }
     from . import slices
@@ -212,23 +215,26 @@ def _import(archive: str, task_id: str | None, res: Result) -> Result:
     return res.finish()
 
 
-def _enable_plugin(tree: Path, ctx: Path | None) -> None:
-    """Project settings of the worktree enable ADLC Framework the way the module does; the base branch may not (ADR-0009)."""
-    wanted: dict = {"enabledPlugins": {"adlc@mosip-labs": True}}
-    source = ctx.parent / ".claude" / "settings.json" if ctx else None
-    if source and source.is_file():
-        try:
-            mod = json.loads(source.read_text(encoding="utf-8"))
-            wanted = {k: mod[k] for k in ("enabledPlugins", "extraKnownMarketplaces") if k in mod} or wanted
-        except ValueError:
-            pass
-    tracked = tree / ".claude" / "settings.json"
-    if tracked.is_file():
-        try:
-            if "adlc@mosip-labs" in (json.loads(tracked.read_text(encoding="utf-8")).get("enabledPlugins") or {}):
-                return                                 # the base branch carries it: nothing to add
-        except ValueError:
-            pass
+def _enable_plugin(tree: Path, ctx: Path | None, clone: Path | None = None) -> None:
+    """Project settings of the worktree enable ADLC Framework the way the module does; the base branch may not (ADR-0009).
+    B237: the module's own untracked `.claude/settings.local.json` counts too, and wins. A checkout that enabled
+    adlc@adlc-local there (and disabled adlc@mosip-labs) gave its worktree no ADLC hooks at all."""
+    wanted: dict = {}
+    sources = [ctx.parent / ".claude" / "settings.json"] if ctx else []
+    if clone:
+        sources += [clone / ".claude" / "settings.json", clone / ".claude" / "settings.local.json"]
+    for source in sources:
+        if source.is_file() and source.parent.parent != tree:
+            try:
+                mod = json.loads(source.read_text(encoding="utf-8"))
+            except ValueError:
+                continue
+            for key in ("enabledPlugins", "extraKnownMarketplaces"):
+                if isinstance(mod.get(key), dict):
+                    wanted[key] = {**wanted.get(key, {}), **mod[key]}
+    wanted = wanted or {"enabledPlugins": {"adlc@mosip-labs": True}}
+    if _adlc_enabled(tree):
+        return                                         # the worktree already turns an adlc plugin on: nothing to add
     local = tree / ".claude" / "settings.local.json"
     try:
         have = json.loads(local.read_text(encoding="utf-8")) if local.is_file() else {}
@@ -240,6 +246,97 @@ def _enable_plugin(tree: Path, ctx: Path | None) -> None:
     local.write_text(json.dumps(have, indent=2) + "\n", encoding="utf-8")
 
 
+def _adlc_enabled(top: Path) -> bool:
+    """An adlc plugin is on in this checkout's project settings (settings.local.json overrides settings.json)."""
+    on: dict = {}
+    for name in ("settings.json", "settings.local.json"):
+        f = top / ".claude" / name
+        try:
+            on.update(json.loads(f.read_text(encoding="utf-8")).get("enabledPlugins") or {}) if f.is_file() else None
+        except (ValueError, AttributeError):
+            pass
+    return any(k.split("@")[0] == "adlc" and v for k, v in on.items())
+
+
+def _base_of(doc: dict) -> str:
+    repo = next(iter(manifest.changed_repos(doc)), None) or {}
+    return str(repo.get("baseline_commit") or (doc.get("scope") or {}).get("base_commit") or "")
+
+
+def _readable(doc: object) -> bool:
+    """Another task's manifest has the shape the overlap check reads. That task's own check reports what is wrong with
+    it (MAN-001); here it crashed the plan approval and `adlc status` of the task beside it."""
+    if not isinstance(doc, dict):
+        return False
+    scope, tracker = doc.get("scope") or {}, doc.get("tracker") or {}
+    if not isinstance(scope, dict) or not isinstance(tracker, dict):
+        return False
+    repos, paths = scope.get("repositories", []), scope.get("approved_paths") or []
+    return (isinstance(repos, list) and all(isinstance(r, dict) for r in repos)
+            and isinstance(paths, list) and all(isinstance(p, str) for p in paths))
+
+
+def overlapping_tasks(doc: dict, path: str | Path) -> list[str]:
+    """I194: other open tasks beside this one that share its ticket or its base commit and whose approved paths
+    overlap (or are not set yet on either side). MERGE-PRODUCTION-CONFIG and SPLIT-HOTLIST opened on the same ticket
+    and base with opposite aims, and nothing said so. One line per task: id, state, what they share."""
+    here = Path(path).resolve()
+    key = (doc.get("tracker") or {}).get("key") or ""
+    base = _base_of(doc)
+    mine = set((doc.get("scope") or {}).get("approved_paths") or [])
+    out = []
+    for other in sorted(here.parent.parent.glob("*/task-manifest.json")):
+        if other.resolve() == here:
+            continue
+        try:
+            o = json.loads(other.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not _readable(o):
+            continue
+        if o.get("current_state") in workspace.TERMINAL_STATES or o.get("outcome") in workspace.TERMINAL_OUTCOMES:
+            continue
+        okey = (o.get("tracker") or {}).get("key") or ""
+        obase = _base_of(o)
+        shared = [w for w, same in (("ticket " + key, key and key == okey), ("base " + base[:10], base and base == obase))
+                  if same]
+        if not shared:
+            continue
+        theirs = set((o.get("scope") or {}).get("approved_paths") or [])
+        common = sorted(p for p in mine for q in theirs if p == q or p.startswith(q.rstrip("/") + "/")
+                        or q.startswith(p.rstrip("/") + "/"))
+        if mine and theirs and not common:
+            continue
+        paths = ("paths " + ", ".join(common[:4]) + (" …" if len(common) > 4 else "")) if common else "paths not set yet"
+        out.append(f"{o.get('task_id') or other.parent.name} ({o.get('current_state')}): same {' and '.join(shared)}, "
+                   f"{paths}")
+    return out
+
+
+def plugin_off(cwd: str | Path) -> str:
+    """B237: a reason when `cwd` is a linked worktree whose project settings turn on no adlc plugin, so Claude Code
+    runs no ADLC hook there (no guard, no subagent marker); "" otherwise. User settings may still enable it."""
+    try:
+        top = Path(gitio.git(cwd, "rev-parse", "--show-toplevel").strip())
+        gd = Path(gitio.git(top, "rev-parse", "--path-format=absolute", "--git-dir").strip())
+        common = Path(gitio.git(top, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
+    except (RuntimeError, OSError):
+        return ""
+    if gd.resolve() == common.resolve() or _adlc_enabled(top):
+        return ""
+    user = Path.home() / ".claude" / "settings.json"
+    try:
+        mine = json.loads(user.read_text(encoding="utf-8")).get("enabledPlugins") or {} if user.is_file() else {}
+    except ValueError:
+        mine = {}
+    if any(k.split("@")[0] == "adlc" and v for k, v in mine.items()):
+        return ""
+    main = common.parent
+    return (f"no ADLC plugin is enabled in {top.as_posix()}/.claude, so no ADLC hook runs in a session there. "
+            f"Copy the enabledPlugins of {main.as_posix()}/.claude/settings.local.json (or settings.json) into "
+            f"{top.as_posix()}/.claude/settings.local.json, then restart that session")
+
+
 def _exclude(clone: Path, patterns: list[str]) -> None:
     """.git/info/exclude is shared by all worktrees: only paths that are never committed, so never `.adlc/`."""
     info = Path(gitio.git(clone, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()) / "info" / "exclude"
@@ -248,6 +345,13 @@ def _exclude(clone: Path, patterns: list[str]) -> None:
     if missing:
         info.parent.mkdir(parents=True, exist_ok=True)
         info.write_text("\n".join(have + missing) + "\n", encoding="utf-8")
+
+
+def _write_doc(path: Path, doc: dict) -> None:
+    """Write the manifest and its checksum. `task worktree` and `task close` wrote it without the sidecar, so the next
+    check reported the task's own command as a hand edit (MAN-023)."""
+    path.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    manifest.stamp_manifest(str(path))
 
 
 def _in_place(doc: dict) -> bool:
@@ -269,13 +373,35 @@ def _worktree(task_id: str | None, base: str | None, branch: str | None, res: Re
     if _in_place(doc):
         wsp["checkout_mode"] = "in_place"
         wsp["clone"] = clone.as_posix()
+        if base:
+            # I118: in place, the task's base and branch were never recorded, so HOTLIST-INTO-ADMIN (stacked on the PMS
+            # merge's local commits) had the person run a script that wrote baseline_commit, base_ref and branch.
+            if not any(manifest._approval_live(doc, a, "base_branch") for a in doc.get("approvals", [])):
+                res.add("TSK-002", BLOCK, "ask the upstream base branch first: no approval base_branch on the task")
+                return res.finish()
+            try:
+                sha = gitio.git(clone, "rev-parse", "--verify", f"{base}^{{commit}}").strip()
+                here = gitio.git(clone, "rev-parse", "--abbrev-ref", "HEAD").strip()
+            except RuntimeError as e:
+                res.add("TSK-002", BLOCK, f"--base {base}: {e}")
+                return res.finish()
+            if branch and branch != here:
+                res.add("TSK-002", BLOCK, f"in place the task works on the checked-out branch {here}, not {branch}")
+                return res.finish()
+            repo = next(iter(manifest.changed_repos(doc)), None)
+            if repo is not None:
+                repo.update(path=clone.as_posix(), branch=here, base_ref=base, baseline_commit=sha)
+                res.add("TSK-010", INFO, f"base {base} ({sha[:12]}), branch {here}")
         ctx = workspace.context_dir(clone, doc)
         if ctx:
-            _enable_plugin(clone, ctx)
-        path.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            _enable_plugin(clone, ctx, None)
+        _write_doc(path, doc)
         res.add("TSK-010", INFO, f"work in place at {clone.as_posix()}; no worktree is created")
         return res.finish()
     tree = clone / ".adlc-work" / "worktrees" / task_id
+    if tree.is_dir() and base:
+        _enable_plugin(tree, workspace.context_dir(tree, doc), clone)
+        return _rebase_record(path, doc, tree, base, res)
     if not tree.is_dir():
         if not base or not branch:
             res.add("TSK-002", BLOCK, f"{tree} does not exist: pass --base <upstream ref> --branch <name>")
@@ -299,14 +425,58 @@ def _worktree(task_id: str | None, base: str | None, branch: str | None, res: Re
     ctx = workspace.context_dir(tree, doc)
     if ctx and ctx.parent != tree:
         wsp["context_dir"] = ctx.as_posix()
-    _enable_plugin(tree, ctx)
-    path.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _enable_plugin(tree, ctx, clone)
+    _write_doc(path, doc)
     res.inputs.update(worktree=tree.as_posix(), context=str(ctx or ""))
+    for line in overlapping_tasks(doc, path):
+        res.add("TSK-015", WARN, f"another open task works on the same thing: {line}. Decide the order with the "
+                                 "person before work starts")
     if ctx is None:
         res.add("TSK-010", WARN, "no .adlc/ found in the clone or its worktrees: onboard the module first")
     res.add("TSK-010", INFO, f"open the session in {tree.as_posix()}; it finds task {task_id} and context "
                              f"{ctx.as_posix() if ctx else '(none)'} by itself")
     return res.finish()
+
+
+def _rebase_record(path: Path, doc: dict, tree: Path, base: str, res: Result) -> Result:
+    """B231: record a new base for a task whose worktree branch was moved onto it. REVIEW-ROUND-3's branch was moved
+    from b5896dd01b to round 2's pushed d614d90367 while the task kept b5896dd01b, so test_integrity, deterministic
+    validation and the never-waivable secrets gate judged round 2's changes as round 3's: three person decisions. The
+    new base must be an ancestor of the worktree's HEAD (the branch really sits on it); records made against the old
+    base are marked stale by their commit check."""
+    if not any(manifest._approval_live(doc, a, "base_branch") for a in doc.get("approvals", [])):
+        res.add("TSK-002", BLOCK, "ask the upstream base branch first: no approval base_branch on the task")
+        return res.finish()
+    try:
+        sha = gitio.git(tree, "rev-parse", "--verify", f"{base}^{{commit}}").strip()
+        head = gitio.git(tree, "rev-parse", "HEAD").strip()
+        gitio.git(tree, "merge-base", "--is-ancestor", sha, head)
+    except RuntimeError:
+        res.add("TSK-002", BLOCK, f"--base {base} is not an ancestor of the worktree's HEAD: move the branch onto it "
+                                  f"first (git -C {tree.as_posix()} rebase {base}, or merge --ff-only)")
+        return res.finish()
+    repo = next(iter(manifest.changed_repos(doc)), None)
+    if repo is None:
+        res.add("TSK-002", BLOCK, "the task names no repository to rebase")
+        return res.finish()
+    old = repo.get("baseline_commit") or ""
+    if old == sha:
+        res.add("TSK-010", INFO, f"base is already {sha[:12]}")
+        return res.finish()
+    repo.setdefault("base_history", []).append({"from": old, "to": sha, "ref": base, "at": _now_iso()})
+    repo.update(base_ref=base, baseline_commit=sha)
+    scope = doc.setdefault("scope", {})
+    if scope.get("base_commit"):
+        scope["base_commit"] = sha
+    _write_doc(path, doc)
+    res.add("TSK-010", INFO, f"base {old[:12] or '(none)'} -> {sha[:12]} ({base}); gates and reviews compare with it "
+                             "from now on: run `adlc gates refresh` before the next move")
+    return res.finish()
+
+
+def _now_iso() -> str:
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _close(task_id: str | None, report: str | None, res: Result) -> Result:
@@ -353,7 +523,7 @@ def _close(task_id: str | None, report: str | None, res: Result) -> Result:
         res.add("TSK-012", INFO, f"worktree {tree.as_posix()} removed (branch {w.get('branch', '?')} kept)")
     if wsp.get("worktrees") is not None:
         wsp["open_worktrees"] = sum(1 for w in wsp["worktrees"] if not w.get("removed_at"))
-    path.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_doc(path, doc)
     if doc.get("current_state") == "FINAL_REPORT":
         done = manifest.apply(str(path), "DONE", "adlc task close")
         for f in done.findings:
@@ -399,11 +569,8 @@ def _covers(doc: dict, path: str) -> bool | None:
         return None
     if any(_match(path, p) for p in approved):
         return True
-    for a in doc.get("approvals") or []:
-        if a.get("action") == "scope_change" and all(a.get(k) for k in ("approver", "reason", "scope", "timestamp")):
-            if any(_match(path, g) for g in str(a.get("scope", "")).replace(",", " ").split()):
-                return True
-    return False
+    from .change_scope import scope_grants
+    return any(_match(path, g) for _, g in scope_grants(doc))
 
 
 def _dirty_shared(doc: dict, task_id: str) -> str:
@@ -472,6 +639,14 @@ def run(action: str, task_id: str | None = None, task_type: str | None = None,
         if doc.get("current_state") in workspace.TERMINAL_STATES or doc.get("outcome") in workspace.TERMINAL_OUTCOMES:
             res.add("TSK-008", BLOCK, f"{task_id} is closed ({doc.get('current_state')}, {doc.get('outcome')})")
             return res.finish()
+        here = workspace.worktree_task()
+        if here:                                  # B227: the active-task file belongs to the main checkout's session
+            if here == task_id:
+                res.add("TSK-008", INFO, f"this worktree already selects {task_id}; the shared active task is unchanged")
+                return res.finish()
+            res.add("TSK-008", BLOCK, f"this is {here}'s worktree: activating {task_id} here would switch the main "
+                                      "checkout's session to it", remediation=f"open the session in {task_id}'s worktree")
+            return res.finish()
         shared = _dirty_shared(doc, task_id)
         if shared:
             res.add("TSK-013", BLOCK, shared, remediation="commit the other task's changes through its workflow, or use a separate task worktree")
@@ -536,8 +711,10 @@ def run(action: str, task_id: str | None = None, task_type: str | None = None,
                                 if a.get("action") in INHERITABLE_APPROVALS and not a.get("consumed_by")]
             doc["exceptions"] = [{**e, "inherited_from": inherit} for e in src.get("exceptions") or []
                                  if e.get("gate") in INHERITABLE_GATES and not e.get("removed_at")]
-        if from_jira and no_ticket:
-            res.add("TSK-002", BLOCK, "pass either --from-jira or --no-ticket, not both")
+            doc["inherited_from"] = inherit
+        if no_ticket:
+            res.add("TSK-002", BLOCK, "every task needs a ticket: --no-ticket is no longer accepted",
+                    remediation="create the task without it, then link or create the ticket at INPUT_VALIDATION")
             return res.finish()
         from datetime import datetime, timezone
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -549,9 +726,11 @@ def run(action: str, task_id: str | None = None, task_type: str | None = None,
         if from_jira:
             key = from_jira.rstrip("/").rsplit("/", 1)[-1]
             doc["tracker"] = {"system": "jira", "url": from_jira, "key": key, "linked_at": stamp}
-        if no_ticket:
-            doc["tracker"] = {"waived": {"action": "tracker_waiver", "approver": "user", "approver_type": "human",
-                                         "reason": no_ticket, "scope": "no ticket", "timestamp": stamp}}
+        if inherit and doc.get("tracker"):
+            from .records import inherit_subtasks_waiver
+            carried = inherit_subtasks_waiver(doc)
+            if carried:
+                res.add("TSK-004", INFO, carried)
         dest.parent.mkdir(parents=True, exist_ok=True)
         from .audit import append_or_restore, snapshot
         saved = snapshot([dest])

@@ -21,6 +21,7 @@ SESSION_CONTEXT = (
     "ADLC Framework hooks are active. git commit / push / gh pr create are denied until the "
     "active task's COMMIT_PR / PR_CLOSEOUT gates pass (python -m adlc guard). "
     "Force-push, hard reset, stash, branch delete, PR merge and production deploy are always denied. "
+    "Commits are `git commit -s` with no Co-authored-by trailer, even when attribution guidance asks for one (GRD-010). "
     "Do not work around a deny. Create or update tasks/<id>/task-manifest.json and run "
     "`python -m adlc manifest --to STATE --apply`."
 )
@@ -190,14 +191,28 @@ def _cwd_from(payload: dict) -> str | None:
 PLUGIN_RAILS = (
     "ADLC Framework hooks are active: git commit / push / gh pr create are denied until the active task's COMMIT_PR / "
     "PR_CLOSEOUT gates pass; force-push, --no-verify, hard reset, stash, branch delete, PR merge and production deploy "
-    "are always denied. Do not work around a deny. Task records: {tasks} (create with `adlc task new`, move with "
+    "are always denied. Commits are `git commit -s` with no Co-authored-by trailer, even when attribution guidance asks "
+    "for one (GRD-010). Do not work around a deny. Task records: {tasks} (create with `adlc task new`, move with "
     "`adlc manifest <m> --to STATE --apply`)."
 )
 
 
+def _rails_cwd(cwd: str | None) -> str | None:
+    """B230: the directory the rails are chosen from. CONFIG-FILES-SPLIT's session had cd'ed into ../mosip-config (the
+    task's second repository, no `.adlc/`) and committed there at INTAKE with a Co-Authored-By trailer: with the cwd
+    outside a module, the hook allowed everything. When the cwd has no module but the session's project directory is
+    one, the project's task still governs the call."""
+    if workspace.module_top(cwd) is not None:
+        return cwd
+    project = os.environ.get("CLAUDE_PROJECT_DIR") or ""
+    if project and workspace.module_top(project) is not None:
+        return project
+    return cwd
+
+
 def handle_plugin(mode: str, payload: dict) -> dict:
     """Plugin hooks run in every repository where the plugin is enabled: rails apply only where `.adlc/` exists."""
-    cwd = _cwd_from(payload)
+    cwd = _rails_cwd(_cwd_from(payload))
     if mode == "shell" and workspace.module_top(cwd) is not None:
         stopped = hard_stop(_command_from(payload))
         if stopped is not None:
@@ -211,6 +226,11 @@ def handle_plugin(mode: str, payload: dict) -> dict:
             text += " " + PLUGIN_RAILS.format(tasks=workspace.tasks_root(cwd))
             now = version.current()
             text += f" ADLC Framework {now}."
+            stale = version.stale_install()           # I119: say so at the start, not on the first command
+            version.register()
+            version.rules_changed(str(payload.get("session_id") or ""))   # I131: this session's view of the rules
+            if stale:
+                text += " " + stale + "."
             manifest, why = workspace.active_manifest(cwd=cwd)
             if manifest:
                 text += f" Active task: {manifest} (chosen by {why}; switch with `adlc task activate --id <id>`)."
@@ -230,10 +250,31 @@ def handle_plugin(mode: str, payload: dict) -> dict:
                              "change affects the task.")
             else:
                 text += " ADLC Framework enabled but not loaded in this session: no active task."
+            note = session.mid_change_note(cwd)                       # I161
+            if note:
+                text += " " + note
         return {"additional_context": text.strip()}
     if not active:
         return {"permission": "allow"}
     return handle(mode, payload, cwd=cwd)
+
+
+def _after_commit(manifest_path: str, command: str) -> str:
+    """After `git commit` in COMMIT_PR, dco and branch_scope read the new commit at once: leaving COMMIT_PR needs them at
+    its HEAD, and nothing else has to be re-checked. Never fails the hook; the transition still checks."""
+    from .guard import classify_shell
+    if classify_shell(command) != "commit":
+        return ""
+    try:
+        doc = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+        if doc.get("current_state") != "COMMIT_PR":
+            return ""
+        from . import gates
+        res = gates.refresh(manifest_path, "COMMIT_PR")
+    except Exception as e:
+        return f"ADLC Framework: dco and branch_scope were not refreshed after the commit ({type(e).__name__}: {e})."
+    rows = [f.message for f in res.findings if f.rule_id in ("GAT-001", "GAT-002", "GAT-005", "GAT-006")]
+    return f"ADLC Framework checked the new commit: {'; '.join(rows)}." if rows else ""
 
 
 def handle(mode: str, payload: dict, cwd: str | None = None) -> dict:
@@ -265,16 +306,20 @@ def handle(mode: str, payload: dict, cwd: str | None = None) -> dict:
         if not manifest:
             return {"permission": "allow"}
         from .guard import post_shell
+        changed = version.RULES_CHANGED if version.rules_changed(str(payload.get("session_id") or "")) else ""
         res = post_shell(manifest, _cwd_from(payload))
+        pushed = _after_commit(manifest, _command_from(payload))
+        if pushed:
+            changed = (pushed + " " + changed).strip()
         blocking = [f for f in res.findings if f.severity == BLOCK and not f.approved_by]
         if not blocking and res.status != "NOT_RUN":
-            return {"permission": "allow"}
+            return {"additional_context": changed} if changed else {"permission": "allow"}
         msg = "ADLC Framework guard: " + "; ".join(f"{f.rule_id}: {f.message}" for f in blocking)
-        return {"additional_context": msg, "user_message": msg}
+        return {"additional_context": (msg + " " + changed).strip(), "user_message": msg}
     if mode == "precompact":
         if manifest:
             from . import handover
-            handover.run(manifest)
+            handover.run(manifest, quick=True)                   # B220: within the hook's time limit
             brief = session.task_brief(Path(manifest))
         else:
             brief = ""
@@ -295,13 +340,19 @@ def handle(mode: str, payload: dict, cwd: str | None = None) -> dict:
     return {"permission": "allow"}
 
 
-def _git_commit_command(msg_file: str | None) -> str:
-    signed = True
+def _git_commit_command(msg_file: str | None, final: bool = False) -> str:
+    """The commit as a command. Only commit-msg (`final`) has the message being committed; at pre-commit the file
+    still holds the previous one, so its subject is not judged."""
+    signed, subject = True, ""
     if msg_file:
         p = Path(msg_file)
         if p.is_file():
-            signed = "signed-off-by:" in p.read_text(encoding="utf-8", errors="replace").lower()
-    return "git commit -s -m hook" if signed else "git commit -m unsigned"
+            text = p.read_text(encoding="utf-8", errors="replace")
+            signed = "signed-off-by:" in text.lower()
+            subject = next((x.strip() for x in text.splitlines() if x.strip()), "")
+    if not signed:
+        return "git commit -m unsigned"
+    return "git commit -s -m '" + re.sub(r"""['"`$\\]""", " ", subject) + "'" if final else "git commit -s --no-edit"
 
 
 def git_exit(mode: str, argv: list[str]) -> int:
@@ -312,7 +363,7 @@ def git_exit(mode: str, argv: list[str]) -> int:
             git_dir = Path(".git")
             cand = git_dir / "COMMIT_EDITMSG"
             msg = str(cand) if cand.is_file() else None
-        res = check_shell(_git_commit_command(msg), manifest)
+        res = check_shell(_git_commit_command(msg, final=bool(argv)), manifest)
     elif mode == "git-push":
         res = check_shell("git push origin HEAD", manifest)
     else:

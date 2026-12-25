@@ -110,14 +110,14 @@ def test_commit_without_task_is_blocked():
 
 def test_commit_before_quality_gate_is_blocked(tmp_path):
     m = write_manifest(tmp_path, current_state="IMPLEMENTATION")
-    res = guard.check_shell("git commit -s -m MOSIP-1", m)
-    assert res.status == "FAIL" and "GRD-003" in ids(res)
+    res = guard.check_shell("git commit -s -m 'MOSIP-1: x'", m)
+    assert res.status == "FAIL" and "GRD-003" in ids(res) and "GRD-024" not in ids(res)
 
 
 def test_signed_commit_at_quality_gate_passes_when_template_gates_pass(tmp_path):
     m = write_manifest(tmp_path)
     assert manifest.transition(m, "COMMIT_PR").status == "PASS"
-    assert guard.check_shell("git commit -s -m MOSIP-1 docs", m).status == "PASS"
+    assert guard.check_shell("git commit -s -m 'MOSIP-1: docs'", m).status == "PASS"
 
 
 def test_force_push_always_denied(tmp_path):
@@ -142,13 +142,13 @@ def test_write_outside_cwd_matches_from_the_git_top(tmp_path):
     (repo / "ui-test").mkdir(parents=True)
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     m = write_manifest(tmp_path, current_state="IMPLEMENTATION",
-                       scope={"module": "svc", "repositories": [], "approved_paths": [".adlc/qa/ui-test-context.md"]})
-    target = repo / ".adlc" / "qa" / "ui-test-context.md"                   # not created yet
+                       scope={"module": "svc", "repositories": [], "approved_paths": ["docs/qa/ui-test-context.md"]})
+    target = repo / "docs" / "qa" / "ui-test-context.md"                    # not created yet
     # the session sits in ui-test/: 0.6.0 matched the bare name and refused an approved path
     assert guard.check_write(str(target), m, cwd=str(repo / "ui-test")).status == "PASS"
-    res = guard.check_write(str(repo / ".adlc/other.md"), m, cwd=str(repo / "ui-test"))
+    res = guard.check_write(str(repo / "docs/other.md"), m, cwd=str(repo / "ui-test"))
     assert res.status == "FAIL" and "GRD-004" in ids(res)
-    assert ".adlc/other.md" in res.to_text()
+    assert "docs/other.md" in res.to_text()
 
 
 def test_write_without_task_is_allowed():
@@ -447,7 +447,8 @@ def test_pr_title_must_start_with_tracker_key(tmp_path):
     assert "GRD-009" not in ids(guard.check_shell('gh pr create --title "#185: Python SDK" --body "Closes #185"', gh))
     assert "GRD-009" not in ids(guard.check_shell(
         'gh pr create --title "inji/pixelpass#185: Python SDK" --body "Closes inji/pixelpass#185"', gh))
-    waived = write_manifest(tmp_path, tracker={"waived": {"action": "tracker_waiver", **HUMAN}}, **ready)
+    waived = write_manifest(tmp_path, tracker={"waived": {"action": "tracker_waiver", **HUMAN}},
+                            adlc_version="1.7.0", **ready)
     assert "GRD-009" not in ids(guard.check_shell('gh pr create --title "anything"', waived))
     assert guard.check_shell('gh pr edit 7 --title "fix"', None).status == "PASS"     # no active task: not a shipping action
 

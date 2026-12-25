@@ -143,6 +143,11 @@
             "files": {
               "type": "object",
               "additionalProperties": {"type": "string"}
+            },
+            "blobs": {
+              "type": "object",
+              "description": "I160: git blob ids of accepted tests HEAD does not hold, to compare a later edit against",
+              "additionalProperties": {"type": "string"}
             }
           }
         },
@@ -505,6 +510,10 @@
             },
             "description": "repository name to the commit a checkout gate was checked at, when the task has more than one repository (MAN-020)."
           },
+          "inputs_fingerprint": {
+            "type": "string",
+            "description": "sha256 of everything the last adlc gates refresh read for this PASS; the next refresh keeps the PASS while it is unchanged (GAT-007)"
+          },
           "checked_at": {
             "type": "string",
             "description": "when the gate was last run (adlc gates refresh)"
@@ -529,6 +538,9 @@
         "$ref": "#/$defs/approval"
       }
     },
+    "retired_approvals": {"type": "array", "items": {"type": "object"}, "description": "B170: incomplete approvals a person retired with approval remove --for"},
+    "inherited_from": {"type": "string", "description": "I127: the task this one was created from with --inherit; the same ticket carries its subtasks waiver"},
+    "retired_exceptions": {"type": "array", "items": {"type": "object"}, "description": "B188: incomplete exceptions a person retired with approval remove --for"},
     "approval_requests": {
       "type": "array",
       "description": "A request waiting for a person. No answer within 30 minutes is a refusal.",
@@ -560,7 +572,7 @@
     },
     "tracker": {
       "type": "object",
-      "description": "The GitHub issue or Jira item this task belongs to, settled at INPUT_VALIDATION before any design or code (core/workflow.yaml tracker_guard, MAN-017): linked after the user confirmed it, created by ADLC Framework on approval create_tracker_item, or waived by a human with a reason.",
+      "description": "The GitHub issue or Jira item this task belongs to, settled at INPUT_VALIDATION before any design or code (core/workflow.yaml tracker_guard, MAN-017): linked after the user confirmed it, or created by ADLC Framework on approval create_tracker_item. It cannot be waived.",
       "properties": {
         "system": {
           "enum": [
@@ -570,7 +582,7 @@
         },
         "key": {
           "type": "string",
-          "description": "github: owner/repo#N (or #N on the primary upstream repo); jira: PROJ-123. Task commit subjects carry it (adlc branch BR-002); the PR title/body link it"
+          "description": "github: owner/repo#N (or #N on the primary upstream repo); jira: PROJ-123. Task commit subjects and the PR title start with it (GRD-024, BR-009, GRD-009); the PR body links it"
         },
         "url": {
           "type": "string"
@@ -603,9 +615,23 @@
         "linked_at": {
           "type": "string"
         },
+        "state": {
+          "enum": [
+            "open",
+            "closed"
+          ],
+          "description": "the ticket's state as last read (adlc tracker state); closed stops the task until the person agrees to reopen it (MAN-017)"
+        },
+        "state_at": {
+          "type": "string"
+        },
+        "reopened": {
+          "type": "object",
+          "description": "who agreed to reopen a closed ticket (approval reopen_tracker_item): approver, reason, at"
+        },
         "waived": {
           "$ref": "#/$defs/approval",
-          "description": "the user declined a ticket: action tracker_waiver, approver, reason, scope, timestamp"
+          "description": "only on a task started before 1.8.0: the user declined a ticket (MAN-017)"
         },
         "closure": {
           "type": "object",
@@ -770,9 +796,46 @@
         "documentation",
         "dev-tooling",
         "bug-fix-fast",
-        "service-consolidation"
+        "service-consolidation",
+        "review-round",
+        "dependency-upgrade-fast"
       ],
       "description": "selects core/workflows/<task_type>.yaml; absent = test-automation (SDET assistant manifests)"
+    },
+    "review_round": {
+      "type": "object",
+      "description": "review-round tasks: the comments of one review, fixed together (adlc round)",
+      "properties": {
+        "comments": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "summary", "class", "status"],
+            "properties": {
+              "id": {"type": "string"},
+              "summary": {"type": "string"},
+              "class": {"enum": ["local", "code", "behaviour", "design"]},
+              "status": {"enum": ["open", "fixed", "replied"]},
+              "decision": {"enum": ["proposed", "agreed", "dropped", "deferred"], "description": "I163: the outcome of discussing the point with the person"},
+              "fix": {"type": "string", "description": "I163: what will change, as agreed"},
+              "why": {"type": "string", "description": "I163: why it is fixed, or why it is dropped"},
+              "decided_at": {"type": "string"},
+              "summary_agreed": {"type": "string", "description": "I167: the point as finally agreed, when it changed in the discussion"},
+              "follow_up": {"type": "string", "description": "I165: the task or ticket that takes a deferred point"},
+              "impacts": {"type": "array", "items": {"type": "string"}, "description": "I163: other areas the point touches, found in the discussion"},
+              "source": {"type": "string"},
+              "files": {"type": "array", "items": {"type": "string"}},
+              "note": {"type": "string"},
+              "added_at": {"type": "string"},
+              "resolved_at": {"type": "string"}
+            }
+          }
+        },
+        "intake_closed_by": {"type": "string"},
+        "intake_closed_at": {"type": "string"},
+        "intake_reason": {"type": "string"},
+        "fix_list_sha256": {"type": "string", "description": "I163: the agreed fix list as the person closed it"}
+      }
     },
     "risk_tier": {
       "enum": [
@@ -921,6 +984,13 @@
         "head_sha": {
           "type": "string"
         },
+        "ci_failed": {"type": "array", "items": {"type": "string"}, "description": "B217: failing checks, from adlc pr record"},
+        "ci_pending": {"type": "array", "items": {"type": "string"}},
+        "ci_optional_failed": {"type": "array", "items": {"type": "string"}, "description": "failing checks the base branch does not require (PRR-006); they do not set ci_status"},
+        "ci_optional_failed_count": {"type": "integer", "minimum": 0},
+        "ci_required_missing": {"type": "array", "items": {"type": "string"}, "description": "required checks that never reported on the PR (PRR-007)"},
+        "dco": {"type": "object", "description": "why GitHub's DCO check failed: verdict unknown (it could not read the PR) or failed (PRR-004, PRR-005)"},
+        "ci_read_at": {"type": "string"},
         "ci_status": {
           "enum": [
             "PENDING",
@@ -1041,6 +1111,59 @@
             "packet_max_chars": {
               "type": "integer",
               "minimum": 1000
+            },
+            "per_subagent": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "context_warn": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "context_warn_1m": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "wall_min": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "budget_changes": {
+          "type": "array",
+          "description": "adlc budget set: who changed a usage limit, why, and the old value (I118)",
+          "items": {
+            "type": "object",
+            "required": [
+              "key",
+              "to",
+              "by",
+              "reason",
+              "at"
+            ],
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "from": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "to": {
+                "type": "integer"
+              },
+              "by": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              }
             }
           }
         }
@@ -1136,7 +1259,8 @@
         "checkout_mode": {
           "enum": [
             "worktree",
-            "single"
+            "single",
+            "in_place"
           ]
         },
         "clone": {
@@ -1205,9 +1329,16 @@
         }
       }
     },
+    "upgrade": {
+      "type": "object",
+      "description": "dependency upgrades: written by adlc upgrade deps",
+      "properties": {
+        "java_target": {"type": "integer", "description": "the Java version the module moves to; evidence/java-deps-<repo>.json holds the inventory"}
+      }
+    },
     "hard_dependencies": {
       "type": "array",
-      "description": "Feature only, checked at REPO_READY before IMPLEMENTATION. Each entry is a repo and a commit SHA a person recorded. An empty list means there are none. A pull-request URL is not a SHA. Optional: an old manifest without this field still validates.",
+      "description": "Features and dependency upgrades, checked at REPO_READY before IMPLEMENTATION. Each entry is a repo and a commit SHA a person recorded. An empty list means there are none. A pull-request URL is not a SHA. Optional: an old manifest without this field still validates.",
       "items": {
         "type": "object",
         "properties": {
@@ -1312,6 +1443,11 @@
         "consumed_by": {
           "type": "string"
         },
+        "covers": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "I127, action plan: scope.approved_paths when the person approved the plan; grants its named sensitive areas and accepts new and moved tests under it into the test freeze"
+        },
         "follow_up": {
           "type": "string",
           "description": "for a gate exception: the ticket or task that closes what was waived (MAN-019)"
@@ -1319,6 +1455,14 @@
         "no_follow_up": {
           "type": "string",
           "description": "for a gate exception: why none is needed, as the user accepted it"
+        },
+        "repo_standing": {
+          "type": "boolean",
+          "description": "I159: a deterministic_validation exception that also covers later tasks changing nothing under its scope paths"
+        },
+        "note": {
+          "type": "string",
+          "description": "B214: a free-text --scope given beside --target on a test_change; the scope is the file"
         },
         "deferred_to": {
           "type": "string",

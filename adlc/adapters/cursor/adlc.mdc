@@ -39,7 +39,8 @@ model for the current state. Switch this chat to that model before the state. Fr
    and, for test work, `.adlc/qa/module-context.md`, `coverage/README.md`, `coverage/AGENTS.md`.
    Repository guidance wins where it is more specific.
 2. INTAKE: classify the request into one task type (`{{CORE}}/core/workflows/`: feature, bug-fix, refactor,
-   dependency-upgrade, database-migration, incident, release, test-automation) and its risk tier. Create the task manifest
+   dependency-upgrade, database-migration, incident, release, test-automation) and its risk tier. A version upgrade starts
+   as `dependency-upgrade-fast` (orchestrator step 1b): one approval, one review; the diff decides if it must widen. Create the task manifest
    (`{{CORE}}/templates/task-manifest.schema.json`) in the task workspace `<clone>/.adlc-work/tasks/<id>/` (excluded from git through .git/info/exclude; never committed).
    Before offering a choice: `python -m adlc status`. Prepare a move: `python -m adlc manifest <m> --next`. Write records with
    `review record`, `approval add`, `limitation add`, not by hand. Waivers need a follow-up (MAN-019).
@@ -47,9 +48,13 @@ model for the current state. Switch this chat to that model before the state. Fr
    open tasks: `python -m adlc task activate --id <id>`. Never hand-write a hand-over or a gate script.
    **Tracker ticket (INPUT_VALIDATION, every task):** find the GitHub issue / Jira item (request, branch, commits,
    `gh issue list --search`, Jira search) and ask the user to confirm it; none -> ask GitHub or Jira (project, type),
-   draft it from the brief + ACs, create it only on approval `create_tracker_item`; or record the user's waiver.
-   Nothing after INPUT_VALIDATION moves without it (MAN-017). Commit subjects carry `tracker.key`, the PR title
-   starts with it (`<KEY>: <summary>`, GRD-009); the PR body links the
+   draft it from the brief + ACs, create it only on approval `create_tracker_item`. It cannot be waived.
+   Closed -> ask; on yes reopen it on approval `reopen_tracker_item`, then `python -m adlc tracker state --state open`.
+   The person learns the change: write `<task>/learn/lesson.yaml` (`{{CORE}}/templates/lesson.yaml`) before the plan's
+   approval and again at QUALITY_GATE, run `python -m adlc learn check`, point them to `python -m adlc ui --learn`, and
+   answer the questions `python -m adlc learn show` lists. It never blocks.
+   Nothing after INPUT_VALIDATION moves without it (MAN-017). Commit subjects and the PR title
+   start with `tracker.key` (`<KEY>: <summary>`, GRD-024, GRD-009); the PR body links the
    ticket. GITHUB_PLANNING: one subtask per template kind, created on approval `create_tracker_subtasks` or waived
    (MAN-018). Closure comments on the ticket and every subtask, on approval `tracker_comment`, before DONE.
 3. S0_BOOTSTRAP_CHECK: `python -m adlc tools` (from `{{CORE}}/validators`) plus any connector/browser the task type needs.

@@ -125,7 +125,7 @@ def in_clone(c, monkeypatch, tid="PP-Y", approved=True):
     over = {"approvals": [{"action": "base_branch", **HUMAN}]} if approved else {}
     return make_task(c / ".adlc-work" / "tasks", tid,
                      scope={"module": "pixelpass", "repositories": [{"name": "pixelpass", "role": "primary"}],
-                            "approved_paths": ["src/**"]}, **over)
+                            "approved_paths": ["src/**"]}, current_state="IMPLEMENTATION", **over)   # B229
 
 
 def test_task_worktree_is_a_full_adlc_session(clone, monkeypatch):
@@ -337,7 +337,8 @@ def _full_report(path, groups):
     return str(path)
 
 
-def test_gates_refresh_finds_coverage_regression_and_usage(tmp_path, repo):
+def test_gates_refresh_finds_coverage_regression_and_usage(tmp_path, repo, monkeypatch):
+    monkeypatch.delenv("CLAUDECODE", raising=False)        # USE-010 wants a transcript when the suite runs in a session
     m = wired(tmp_path, repo, current_state="QUALITY_GATE")
     ev = m.parent / "evidence"
     ev.mkdir()
