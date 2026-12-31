@@ -87,6 +87,46 @@ def test_cli_writes_config_merge_evidence(tmp_path, monkeypatch, capsys):
     assert json.loads(out.read_text(encoding="utf-8"))["status"] == "PASS"
 
 
+OLD_SRC = "@Configuration class A { @Bean RestTemplate rt() { return null; } }\nclass U { private RestTemplate rt; }\n"
+
+
+def _java(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _bean_trees(tmp_path, extra):
+    old, merged = tmp_path / "old", tmp_path / "merged"
+    _java(old / "A.java", OLD_SRC)
+    _java(merged / "A.java", OLD_SRC)
+    _java(merged / "P.java", extra)
+    return str(old), str(merged)
+
+
+def test_beans_decision_settles_a_changed_provider(tmp_path):
+    old, merged = _bean_trees(tmp_path, "@Configuration class P { @Bean(defaultCandidate = false) "
+                                        "RestTemplate pms() { return null; } }\n")
+    blocked = capabilities.beans(old, merged)
+    assert blocked.status == "FAIL" and "has no decision" in blocked.findings[0].message
+    decided = capabilities.beans(old, merged, ["RestTemplate=pms bean is defaultCandidate=false"])
+    assert decided.status == "PASS"
+    assert decided.inputs["decisions"] == ["RestTemplate=pms bean is defaultCandidate=false"]
+    assert any(f.message.endswith(": decided") for f in decided.findings)
+    # the real problem still blocks: a decision for another type does not cover RestTemplate
+    assert capabilities.beans(old, merged, ["ObjectMapper"]).status == "FAIL"
+
+
+def test_cli_writes_beans_evidence_with_decisions(tmp_path):
+    from adlc.__main__ import main
+    old, merged = _bean_trees(tmp_path, "@Configuration class P { @Bean RestTemplate pms() { return null; } }\n")
+    out = tmp_path / "evidence" / "beans.json"
+    try:
+        main(["beans", "--old", old, "--merged", merged, "--decision", "RestTemplate", "--out", str(out)])
+    except SystemExit:
+        pass
+    assert json.loads(out.read_text(encoding="utf-8"))["status"] == "PASS"
+
+
 def test_local_run_decision_values():
     def wanted(v):
         return capabilities.local_run_wanted({"decisions": [{"key": "local_run", "value": v}]})
@@ -149,3 +189,32 @@ def test_behaviour_acs_are_required_when_leaving_input_validation(tmp_path):
     d["task_type"], d["risk_tier"] = "feature", "L2"
     d["requirements"]["acceptance_criteria"] = []
     assert "REQ-007" not in ids(manifest.transition(write(tmp_path, d), "IMPACT_ANALYSIS"))
+
+
+def test_a_later_record_of_the_same_analysis_replaces_an_earlier_fail(tmp_path):
+    """B182: 13 superseded milestone records blocked CON-002 on PMS-INTO-ADMIN although the latest of each passed."""
+    import os
+    ev = tmp_path / "evidence"
+    ev.mkdir()
+    (ev / "compatibility.json").write_text(json.dumps({"ref": "abc", "retired": []}), encoding="utf-8")
+    (ev / "config-merge.json").write_text(json.dumps({"status": "PASS", "inputs": {"merged": "m.properties"}}),
+                                          encoding="utf-8")
+    old = ev / "beans-m3.json"
+    old.write_text(json.dumps({"status": "FAIL", "inputs": {"old": "o", "merged": "m", "decisions": []}}), encoding="utf-8")
+    new = ev / "beans-m7.json"
+    new.write_text(json.dumps({"status": "PASS", "inputs": {"old": "o", "merged": "m", "decisions": ["RestTemplate"]}}),
+                   encoding="utf-8")
+    os.utime(old, (1_000, 1_000))
+    assert capabilities.consolidation_evidence(ev) == []
+    other = ev / "beans-pms.json"                   # another analysis (other trees) still counts on its own
+    other.write_text(json.dumps({"status": "FAIL", "inputs": {"old": "pms", "merged": "m"}}), encoding="utf-8")
+    gaps = capabilities.consolidation_evidence(ev)
+    assert len(gaps) == 1 and "beans-pms.json is FAIL" in gaps[0][0]
+    os.utime(new, (500, 500))                       # the FAIL is the newer one: it blocks again
+    assert any("beans-m3.json is FAIL" in g[0] for g in capabilities.consolidation_evidence(ev))
+
+
+def test_local_stack_inventory_and_test_baselines_are_checklist_decisions():
+    """I109: the merge plan lists each source stack's components and the source test results it compares with."""
+    missing = capabilities.missing_decisions({"task_type": "service-consolidation", "decisions": []})
+    assert {"local_stack_inventory", "test_baselines"} <= set(missing)

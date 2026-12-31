@@ -1,25 +1,29 @@
 """Optional local screen for the same task the terminal uses.
 
-  python -m adlc ui [--port 8765]
+  python -m adlc ui [--port 8765] [--learn]
+  python -m adlc ui --review <pull request link>     a reviewer's page for one pull request (review_page.py)
 
 Cursor and Claude stay the way you work. This command is the only thing that opens the screen.
 Hooks and session start do not call it. The page lists tasks, shows what blocks the next move,
 and records an approval or a transition through the existing commands. It listens on 127.0.0.1
-only. A gate passes only when its check passes.
+only. A gate passes only when its check passes. The Learn tab shows the task's lesson and keeps the person's
+answers and questions (learn.py); it never changes the task.
 
   UI-001  the page was served                                                     INFO
 """
 from __future__ import annotations
 
 import json
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import manifest, records, task, workspace
+from . import learn, manifest, records, task, tutor, workspace
 from .result import BLOCK, Result
 
 PAGE = Path(__file__).with_name("ui_page.html")
+REVIEW_PAGE = Path(__file__).with_name("review_page.html")
 BRAND = Path(__file__).with_name("ui_brand")
 HOSTS = {"127.0.0.1", "localhost", "::1"}
 _BRAND_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
@@ -47,7 +51,16 @@ def task_list() -> dict:
             "outcome": doc.get("outcome") or "",
             "active": active is not None and path.resolve() == active.resolve(),
         })
-    return {"tasks": rows}
+    return {"tasks": rows} if rows else {"tasks": [], "folder": os.getcwd(), "reads": str(task.tasks_root()),
+                                        "command": open_command()}
+
+
+def open_command() -> str:
+    """The command that opens this screen for another project. The screen reads the folder it was started in: started
+    elsewhere it said only "No task yet" while nine tasks were open in the project next door."""
+    cli = (Path(__file__).resolve().parents[1] / "adlc_cli.py").as_posix()
+    go, then = ("Set-Location", ";") if os.name == "nt" else ("cd", " &&")
+    return f'{go} "<project folder>"{then} python "{cli}" ui --learn'
 
 
 def _moves(doc: dict) -> tuple[list[str], str]:
@@ -119,6 +132,25 @@ def apply_move(body: dict) -> Result:
     return manifest.apply(str(path), to_state, str(body.get("note") or ""))
 
 
+def learn_view(task_id: str) -> dict | None:
+    path = _manifest(task_id)
+    return None if path is None else learn.view(path, json.loads(path.read_text(encoding="utf-8")))
+
+
+def learn_save(body: dict) -> str:
+    path = _manifest(str(body.get("id") or ""))
+    if path is None:
+        return "unknown task"
+    doc, kind = json.loads(path.read_text(encoding="utf-8")), body.get("kind")
+    problem = "" if kind == "answer" else learn.save(path, doc, body)
+    if not problem and kind in ("ask", "answer"):         # the person pressed Ask, or Answer now on a waiting question
+        rows = learn.learner(path)["questions"]
+        tutor.start(path, doc, str(body.get("key") or "") if kind == "answer" else rows[-1]["id"])
+    if not problem and kind == "explain":
+        tutor.review(path, doc)
+    return problem
+
+
 def _brand(path: str) -> tuple[str, bytes] | None:
     name = path.removeprefix("/brand/")
     if not name or "/" in name or "\\" in name or not task.ID_RX.match(name):
@@ -152,6 +184,14 @@ def dispatch(method: str, path: str, query: dict, body: dict | None) -> tuple[in
         if view is None:
             return 404, "application/json", b'{"status":"NOT_RUN","summary":"unknown task"}'
         return 200, "application/json", json.dumps(view).encode()
+    if method == "GET" and path == "/api/learn":
+        shown = learn_view((query.get("id") or [""])[0])
+        if shown is None:
+            return 404, "application/json", b'{"summary":"unknown task"}'
+        return 200, "application/json", json.dumps(shown).encode()
+    if method == "POST" and path == "/api/learn":
+        problem = learn_save(body or {})
+        return (400 if problem else 200), "application/json", json.dumps({"summary": problem}).encode()
     if method == "POST" and path == "/api/approve":
         res = approve(body or {})
         return (200 if res.status == "PASS" else 400), "application/json", res.to_json().encode()
@@ -163,6 +203,8 @@ def dispatch(method: str, path: str, query: dict, body: dict | None) -> tuple[in
 
 
 class Handler(BaseHTTPRequestHandler):
+    route = staticmethod(dispatch)
+
     def _send(self, code: int, content_type: str, payload: bytes) -> None:
         self.send_response(code)
         self.send_header("Content-Type", content_type)
@@ -208,28 +250,45 @@ class Handler(BaseHTTPRequestHandler):
         if not self._local(False):
             return
         parsed = urlparse(self.path)
-        code, kind, payload = dispatch("GET", parsed.path, parse_qs(parsed.query), None)
+        code, kind, payload = self.route("GET", parsed.path, parse_qs(parsed.query), None)
         self._send(code, kind, payload)
 
     def do_POST(self) -> None:  # noqa: N802
         if not self._local(True):
             return
         parsed = urlparse(self.path)
-        code, kind, payload = dispatch("POST", parsed.path, parse_qs(parsed.query), self._body())
+        code, kind, payload = self.route("POST", parsed.path, parse_qs(parsed.query), self._body())
         self._send(code, kind, payload)
 
     def log_message(self, fmt: str, *args) -> None:
         return
 
 
-def serve(port: int = 8765, host: str = "127.0.0.1", open_browser: bool = True) -> int:
+def serve(port: int = 8765, host: str = "127.0.0.1", open_browser: bool = True, learn: bool = False,
+          review: str = "") -> int:
     if host not in HOSTS:
         print("the UI listens on this machine only")
         return 2
-    server = ThreadingHTTPServer((host, port), Handler)
+    os.environ["GIT_OPTIONAL_LOCKS"] = "0"             # the page asks Git often: it must not lock out a session's commit
+    handler = Handler
+    if review:
+        import subprocess
+        from . import review_page
+        try:
+            route = review_page.routes(review_page.Review(review), REVIEW_PAGE)
+        except (review_page.Problem, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            print(exc)
+            return 2
+        handler = type("ReviewHandler", (Handler,), {"route": staticmethod(route)})
+    server = ThreadingHTTPServer((host, port), handler)
     url = f"http://{host}:{server.server_address[1]}/"
     server.ui_origin = url
+    if learn:
+        url += "#learn"
     print(f"ADLC UI {url}  (Ctrl+C to stop)", flush=True)
+    if not review and not any(True for _ in task._iter()):
+        print(f"no tasks here: this screen reads {task.tasks_root()}\nfor another project, stop it and run: "
+              f"{open_command()}", flush=True)
     if open_browser:
         import webbrowser
         webbrowser.open(url)

@@ -77,6 +77,10 @@ def task_brief(manifest_path: Path) -> str:
     limits = [str(item.get("id")) for item in doc.get("known_limitations") or [] if isinstance(item, dict) and item.get("id")]
     if limits:
         bits.append("Open limitations: " + ", ".join(limits[:5]) + ".")
+    from . import learn
+    asked = learn.waiting(manifest_path)
+    if asked:
+        bits.append(f"{len(asked)} question(s) wait on the Learn board (adlc learn show).")
     if state == "WAITING_FOR_USER":
         bits.append(f"Waiting because resume_state is {doc.get('resume_state') or 'unset'}.")
     return " ".join(bits)
@@ -90,3 +94,33 @@ def run() -> int:
     if text:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}))
     return 0
+
+
+MID_CHANGE = ("IMPLEMENTATION", "UNIT_TEST_EXECUTION", "IMPLEMENTATION_REVIEW", "DETERMINISTIC_VALIDATION",
+              "COMPONENT_TEST_EXECUTION", "FRESH_CONTEXT_REVIEW", "SYSTEM_TEST_EXECUTION", "QUALITY_GATE",
+              "FAILURE_TRIAGE", "COMMIT_PR")
+
+
+def mid_change_note(cwd: str | None) -> str:
+    """I161: another session on the same checkout described HEAD while a task had changed the working tree. Name the
+    task, its state and the uncommitted files, so an answer says which version it describes."""
+    from . import workspace
+    from .gitio import git
+    rows = []
+    try:
+        for tid, path, doc in __import__("adlc.task", fromlist=["_iter"])._iter():
+            if doc.get("current_state") in MID_CHANGE and doc.get("outcome") not in workspace.TERMINAL_OUTCOMES:
+                rows.append((tid, doc.get("current_state")))
+    except (OSError, ValueError, RuntimeError):
+        return ""
+    if not rows:
+        return ""
+    try:
+        status = git(cwd or ".", "status", "--porcelain", "--untracked-files=no")
+    except (RuntimeError, OSError):
+        status = ""
+    files = [ln[3:].strip() for ln in status.splitlines() if ln[3:].strip() and "/.adlc" not in "/" + ln[3:]]
+    tasks = ", ".join(f"{t} ({st})" for t, st in rows)
+    shown = ", ".join(files[:8]) + (f" and {len(files) - 8} more" if len(files) > 8 else "")
+    return (f"This checkout is mid-change: task {tasks}" + (f" has uncommitted edits to {shown}" if files else "")
+            + ". When you describe code, say whether you read HEAD (git show HEAD:<file>) or the working tree.")

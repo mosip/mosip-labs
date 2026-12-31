@@ -10,11 +10,16 @@ ships without a bump stays invisible on machines that already have ADLC Framewor
   VER-002  VERSION and .claude-plugin/plugin.json disagree                                                 BLOCK
   VER-003  version is not MAJOR.MINOR.PATCH                                                                BLOCK
   VER-004  the version (and, with --base, the base version and the shipped files that changed)            INFO
-  VER-005  this copy runs from the plugin cache but a newer version sits beside it: the session (or a
-           full-path call) uses a stale ADLC Framework; restart the session after `/plugin update`                WARN
+  VER-005  a newer ADLC Framework is on this machine: beside this copy in the plugin cache (restart the session
+           after `/plugin update`), or another copy that has run here, such as a checkout called by full path   WARN
 
-Every command prints the VER-005 line on stderr, so a session that started before the plugin was installed or
+Every command prints the VER-005 line on stderr (once per 12 hours for the same line, I178), so a session that started before the plugin was installed or
 updated (MAT-ONBOARD ran the 0.7.2 CLI by full path with 0.8.0 installed) finds out on its first call.
+
+I119: the cache check alone could not see a copy outside the cache. HOTLIST-INTO-ADMIN ran the 0.10.0 plugin for a day
+while the 0.13 checkout the PMS task used sat on the same machine, and nothing said so. Every copy that runs now records
+its root and version in <ADLC_HOME or ~/.adlc>/copies.json, and a copy warns when a recorded copy that still exists is
+newer. A copy that is gone is dropped from the list.
 """
 from __future__ import annotations
 
@@ -43,19 +48,193 @@ def _key(v: str) -> tuple[int, ...] | None:
     return tuple(int(x) for x in m.groups()) if m else None
 
 
+def started_before(doc: dict, version: str) -> bool:
+    """The task records an ADLC version lower than `version`. False when it records none."""
+    began, limit = _key(str(doc.get("adlc_version") or "")), _key(version)
+    return began is not None and limit is not None and began < limit
+
+
+def started_on(doc: dict, version: str) -> bool:
+    """The task records `version` or a later one. False when it records none."""
+    began, limit = _key(str(doc.get("adlc_version") or "")), _key(version)
+    return began is not None and limit is not None and began >= limit
+
+
+def _home() -> Path:
+    import os
+    return Path(os.environ.get("ADLC_HOME") or (Path.home() / ".adlc"))
+
+
+def _copies() -> Path:
+    return _home() / "copies.json"
+
+
+def _read_copies() -> dict[str, str]:
+    try:
+        rows = json.loads(_copies().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {str(k): str(v) for k, v in rows.items()} if isinstance(rows, dict) else {}
+
+
+def _scratch(root: Path) -> bool:
+    """I178: a copy under the temp folder is a build or test worktree, not one a task runs on. REVIEW-ROUND-2 was told
+    '1.8.0 has run on this machine from .../Temp/.../scratchpad/adlc-rebase' after a fix was tested there."""
+    import os
+    import tempfile
+    if os.environ.get("ADLC_TEMP_COPIES") == "1":     # the validator tests build their copies under the temp folder
+        return False
+    try:
+        tmp = Path(tempfile.gettempdir()).resolve()
+        root = root.resolve()
+    except OSError:
+        return False
+    return root == tmp or tmp in root.parents
+
+
+def register(core: Path = CORE) -> None:
+    """Record this copy's root and version for VER-005 (I119). Copies that are gone are dropped. Never raises."""
+    try:
+        core = core.resolve()
+        ver = current(core)
+        if not _key(ver) or _scratch(core):
+            return
+        rows = {k: v for k, v in _read_copies().items() if (Path(k) / PLUGIN).is_file()}
+        key = core.as_posix()
+        if rows.get(key) == ver:
+            return
+        rows[key] = ver
+        _copies().parent.mkdir(parents=True, exist_ok=True)
+        tmp = _copies().with_suffix(".tmp")
+        tmp.write_text(json.dumps(rows, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.replace(_copies())
+    except OSError:
+        return
+
+
+def _newer_elsewhere(core: Path) -> tuple[str, Path] | None:
+    """The newest recorded copy, other than this one, whose version (read now, not as recorded) is above this copy's."""
+    mine = _key(current(core))
+    if not mine:
+        return None
+    best: tuple[tuple[int, ...], str, Path] | None = None
+    for root in _read_copies():
+        other = Path(root)
+        try:
+            if other.resolve() == core or _scratch(other):
+                continue
+        except OSError:
+            continue
+        ver = current(other)
+        k = _key(ver)
+        if k and k > mine and (best is None or k > best[0]):
+            best = (k, ver, other)
+    return (best[1], best[2]) if best else None
+
+
+def _cli(root: Path) -> str:
+    return (root / "bin" / "adlc").as_posix()
+
+
+RULE_FILES = ("guard.py", "change_scope.py", "test_integrity.py")
+
+
+def rules_digest(core: Path = CORE) -> str:
+    """I131: a fingerprint of the code that refuses things (guard, change-scope, test freeze). A fix inside one version
+    gave a running session no signal, so SYNCDATA-INTO-ADMIN kept a workaround learned from a false refusal (B192):
+    its briefs told agents to stop for `git rm -f`, and the task sat idle two hours on a manual step."""
+    import hashlib
+    h = hashlib.sha256()
+    for name in RULE_FILES:
+        try:
+            h.update((core / "validators" / "adlc" / name).read_bytes())
+        except OSError:
+            continue
+    return h.hexdigest()[:16]
+
+
+def rules_changed(session_id: str, core: Path = CORE) -> bool:
+    """Record this session's view of the rules; True once when they changed since the session last looked."""
+    if not session_id or not re.fullmatch(r"[\w.-]{1,128}", session_id):
+        return False
+    path = _home() / "sessions" / f"{session_id}.rules"
+    now = rules_digest(core)
+    try:
+        before = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        before = ""
+    if before == now:
+        return False
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(now + "\n", encoding="utf-8")
+    except OSError:
+        return False
+    return bool(before)
+
+
+RULES_CHANGED = ("ADLC Framework guard rules changed since this session started (same version, a fix). A refusal seen "
+                 "earlier may no longer apply: before telling a subagent to stop or giving the person a command to run, "
+                 "check it with `adlc guard --shell \"<command>\"` and run it yourself when it passes.")
+
+
 def stale_install(core: Path = CORE) -> str:
-    """'' or a one-line warning when <cache>/<marketplace>/adlc/<ver>/ has a higher sibling version."""
+    """'' or a one-line warning: <cache>/<marketplace>/adlc/<ver>/ has a higher sibling version, or another copy that
+    ran on this machine is newer (I119)."""
     core = core.resolve()
     if "cache" not in core.parts or not _key(core.name):
-        return ""
+        other = _newer_elsewhere(core)
+        if other is None:
+            return ""
+        ver, root = other
+        return (f"VER-005 running ADLC Framework {current(core)} from {core.as_posix()}, but {ver} has run on this "
+                f"machine from {root.as_posix()}: if this task should use it, call {_cli(root)} (or install it and "
+                "restart the session); tell the person which copy the task runs on")
     mine = _key(current(core)) or _key(core.name)
     newer = [d for d in core.parent.iterdir() if d.is_dir() and _key(d.name) and _key(d.name) > mine
              and (d / PLUGIN).is_file()]
-    if not newer:
+    if newer:
+        best = max(newer, key=lambda d: _key(d.name))
+        return (f"VER-005 running ADLC Framework {core.name} from the plugin cache, but {best.name} is installed beside "
+                f"it: restart the session so it loads {best.name} (do not call an older copy by full path)")
+    other = _newer_elsewhere(core)
+    if other is None:
         return ""
-    best = max(newer, key=lambda d: _key(d.name))
-    return (f"VER-005 running ADLC Framework {core.name} from the plugin cache, but {best.name} is installed beside it: "
-            f"restart the session so it loads {best.name} (do not call an older copy by full path)")
+    ver, root = other
+    return (f"VER-005 running ADLC Framework {core.name} from the plugin cache, but {ver} has run on this machine from "
+            f"{root.as_posix()}: if this task should use it, call {_cli(root)} (or install it and restart the "
+            "session); tell the person which copy the task runs on")
+
+
+NOTICE_EVERY = 12 * 3600
+
+
+def say_once(text: str) -> bool:
+    """I178: the same VER-005 line was printed on every `adlc` call of a task (service start, gateway, each rig build,
+    coverage), though the person had chosen the copy and the session could not act on it. A line is said once, then
+    again only after NOTICE_EVERY seconds or when its text changes (another copy, another version)."""
+    import hashlib
+    import time
+    if not text:
+        return False
+    key = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    path = _home() / "notices.json"
+    try:
+        seen = json.loads(path.read_text(encoding="utf-8"))
+        seen = seen if isinstance(seen, dict) else {}
+    except (OSError, ValueError):
+        seen = {}
+    now = time.time()
+    if now - float(seen.get(key) or 0) < NOTICE_EVERY:
+        return False
+    seen = {k: v for k, v in seen.items() if now - float(v or 0) < NOTICE_EVERY}
+    seen[key] = now
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(seen) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    return True
 
 
 def acknowledge(manifest_path: str, ver: str | None = None, core: Path = CORE) -> Result:

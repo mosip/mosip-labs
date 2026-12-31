@@ -85,7 +85,7 @@ def test_post_shell_honours_scope_grants_and_reports_once(tmp_path):
     d = doc(scope={"module": "m", "approved_paths": ["local/**"],
                    "repositories": [{"name": "r", "path": str(repo)}]},
             approvals=[{"action": "scope_change", "approver": "mohan", "reason": "r", "scope": "api-test/**",
-                        "timestamp": "2026-12-03T00:00:00Z"}])
+                        "timestamp": "2026-12-03T00:00:00Z"}], current_state="IMPLEMENTATION")   # B229
     m = write(tmp_path, d)
     (repo / "api-test").mkdir()
     (repo / "api-test" / "pom.xml").write_text("<p/>\n", encoding="utf-8")
@@ -94,6 +94,42 @@ def test_post_shell_honours_scope_grants_and_reports_once(tmp_path):
     assert not any("api-test" in (f.path or "") for f in first.findings)      # granted
     assert any(f.rule_id == "GRD-011" and f.path == "other.txt" for f in first.findings)
     assert not any(f.rule_id == "GRD-011" for f in guard.post_shell(m).findings)   # not repeated
+
+
+def test_post_shell_reads_the_template_and_the_module_config_once(tmp_path, monkeypatch):
+    """MERGE-PRODUCTION-CONFIG has 2,478 changed files; both were read again for each one, so the hook was cut off at
+    its 30 s limit and reported nothing."""
+    from adlc import brief, manifest
+    repo = tmp_path / "repo"
+    (repo / ".adlc").mkdir(parents=True)
+    git(repo, "init", "-q")
+    (repo / "Old.java").write_text("class Old {}\n", encoding="utf-8")
+    (repo / ".adlc" / "module.yaml").write_text("module: m\nfrozen:\n  - Old.java\n", encoding="utf-8")
+    commit_all(repo, "base")
+    (repo / "Old.java").write_text("class Old { int x; }\n", encoding="utf-8")
+    for i in range(30):
+        (repo / f"f{i}.txt").write_text("x\n", encoding="utf-8")
+    calls = {"template": 0, "config": 0}
+    template, globs = manifest.load_template, brief.frozen_globs
+
+    def count(name, fn):
+        def run(*args):
+            calls[name] += 1
+            return fn(*args)
+        return run
+    monkeypatch.setattr(manifest, "load_template", count("template", template))
+    monkeypatch.setattr(brief, "frozen_globs", count("config", globs))
+    scope = {"module": "m", "approved_paths": ["local/**"], "base_commit": git(repo, "rev-parse", "HEAD").strip(),
+             "repositories": [{"name": "r", "path": str(repo)}]}
+    for state in ("IMPLEMENTATION", "INPUT_VALIDATION"):
+        calls.update(template=0, config=0)
+        (tmp_path / state).mkdir()
+        res = guard.post_shell(write(tmp_path / state, doc(scope=scope, current_state=state)))
+        assert calls == {"template": 1, "config": 1}
+        found = {(f.rule_id, f.path) for f in res.findings}
+        assert ("GRD-022", "Old.java") in found                        # still refused
+        assert {p for r, p in found if r == "GRD-011"} == {f"f{i}.txt" for i in range(30)}
+        assert ("GRD-024" in {r for r, _ in found}) == (state == "INPUT_VALIDATION")
 
 
 # --- B87 / B89 ---------------------------------------------------------------------------------------------------

@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from pathlib import Path
@@ -30,13 +31,16 @@ from .result import BLOCK, INFO, WARN, Result
 CHECKLIST = (
     "helm_ingress", "both_property_sets", "bean_clash", "swagger", "security_advice",
     "scheduler", "dockerfiles", "ci_urls", "api_test_urls", "rollback_charts", "local_run",
+    # I109: merging two local stacks dropped PMS's working mocks and stub DBs with no inventory, and the plan said there
+    # were no base API-test results although PMS's README recorded 1955/1955: about 2 h to rediscover both.
+    "local_stack_inventory", "test_baselines",
 )
 CONSOLIDATION_EVIDENCE = (("compatibility*.json", "adlc compatibility --repo <merged> --ref <base> --out "
                            "<task>/evidence/compatibility.json --retired <old service name>"),
                           ("config-merge*.json", "adlc config-merge --old <a.properties> --old <b.properties> "
                            "--merged <merged.properties> --out <task>/evidence/config-merge.json"),
                           ("beans*.json", "adlc beans --old <old tree> --merged <merged tree> "
-                           "--out <task>/evidence/beans.json"))
+                           "[--decision <Type>] --out <task>/evidence/beans.json"))
 NO_LOCAL_RUN = re.compile(r"(?i)^\s*(?:no|none|n/?a|not[\s_-]*(?:needed|required|applicable)|skip)\b")
 SCANNERS = ("owasp dependency-check", "osv-scanner", "trivy", "github dependency graph", "sbom")
 FIELD = re.compile(r"private\s+(?:final\s+)?([A-Z]\w+)\s+\w+\s*;")
@@ -60,16 +64,35 @@ def consolidation_evidence(evidence: str | Path) -> list[tuple[str, str]]:
         if not files:
             gaps.append((f"no evidence/{pattern}", command))
             continue
+        newest: dict[str, tuple[float, Path, dict]] = {}
         for path in files:
             try:
                 rec = json.loads(path.read_text(encoding="utf-8"))
+                when = path.stat().st_mtime
             except (OSError, ValueError):
                 gaps.append((f"{path.name} is not readable JSON", command))
                 continue
-            status = rec.get("status") if isinstance(rec, dict) else None
+            if not isinstance(rec, dict):
+                gaps.append((f"{path.name} is not a record", command))
+                continue
+            key = _analysed(rec, path)
+            if key not in newest or when >= newest[key][0]:
+                newest[key] = (when, path, rec)
+        for _, path, rec in newest.values():
+            status = rec.get("status")
             if status not in (None, "PASS"):          # compatibility.json is a report without a status
                 gaps.append((f"{path.name} is {status}: every changed key / bean needs a decision", command))
     return gaps
+
+
+def _analysed(rec: dict, path: Path) -> str:
+    """B182: what a consolidation record analysed (its inputs, without the decisions given). A later record of the same
+    analysis replaces an earlier one, as B119 does for gates, so a milestone's superseded FAIL no longer blocks CON-002;
+    a record of another module or file still counts on its own. A record without inputs stands alone."""
+    inputs = rec.get("inputs")
+    if not isinstance(inputs, dict) or not inputs:
+        return f"file:{path.name}"
+    return json.dumps({k: v for k, v in inputs.items() if k not in ("decisions",)}, sort_keys=True, default=str)
 
 
 def local_run_wanted(doc: dict) -> str:
@@ -247,8 +270,12 @@ def _providers(root: Path) -> dict[str, set[str]]:
     return found
 
 
-def beans(old: str, merged: str) -> Result:
-    res = Result("beans", inputs={"old": old, "merged": merged})
+def beans(old: str, merged: str, decisions: list[str] | None = None) -> Result:
+    """BEAN-001 per injected type whose providers changed; a type the person decided (--decision <Type>, e.g. the new
+    provider is defaultCandidate=false / @Qualifier-only and the old one stays @Primary) is reported as INFO."""
+    given = [str(d).strip() for d in decisions or [] if str(d).strip()]
+    decided = {d.split("=", 1)[0].strip() for d in given}      # "<Type>" or "<Type>=<why the new provider is right>"
+    res = Result("beans", inputs={"old": old, "merged": merged, "decisions": given})
     left, right = _providers(Path(old)), _providers(Path(merged))
     for path in Path(merged).rglob("*.java"):
         if "target" in path.parts:
@@ -257,17 +284,33 @@ def beans(old: str, merged: str) -> Result:
         for match in FIELD.finditer(text):
             kind = match.group(1)
             if left.get(kind) and right.get(kind) and left[kind] != right[kind]:
-                res.add("BEAN-001", BLOCK, f"{path.name} {kind} was {sorted(left[kind])} and is {sorted(right[kind])}")
+                if kind in decided:
+                    res.add("BEAN-001", INFO, f"{path.name} {kind} was {sorted(left[kind])} and is "
+                                              f"{sorted(right[kind])}: decided")
+                else:
+                    res.add("BEAN-001", BLOCK, f"{path.name} {kind} was {sorted(left[kind])} and is "
+                                               f"{sorted(right[kind])} and has no decision",
+                            remediation=f"adlc beans ... --decision \"{kind}=<why every existing injection point still gets the old bean>\"")
     if not any(f.rule_id == "BEAN-001" for f in res.findings):
         res.add("BEAN-001", INFO, "injection points resolve to the same beans")
     return res.finish()
 
 
+# B169: the task folder holds this check's own evidence (mocks.json, mocks-pre.stdout), which it then flagged as mocks
+# without a citation; build output, git internals and installed packages are not the repository's mocks either.
+MOCK_SKIP = {"target", ".adlc-work", ".adlc-work", ".git", "node_modules"}
+
+
 def mocks(repo: str) -> Result:
     res = Result("mocks", inputs={"repo": repo})
     root = Path(repo)
-    files = [p for p in root.rglob("*") if p.is_file() and "mock" in p.relative_to(root).as_posix().lower()
-             and "target" not in p.relative_to(root).parts]
+    files = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in MOCK_SKIP]      # never descend into a skipped tree
+        for name in filenames:
+            p = Path(dirpath) / name
+            if "mock" in p.relative_to(root).as_posix().lower():
+                files.append(p)
     if not files:
         res.add("MCK-001", INFO, "no mock files")
         return res.finish()

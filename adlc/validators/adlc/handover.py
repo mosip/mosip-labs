@@ -54,10 +54,11 @@ def _stale(doc: dict, commit: str) -> list[str]:
             and commit and g["checked_at_commit"] != commit]
 
 
-def build(path: Path, doc: dict) -> str:
+def build(path: Path, doc: dict, quick: bool = False) -> str:
     tid, state, resume = doc.get("task_id", path.parent.name), doc.get("current_state"), doc.get("resume_state")
     nxt = resume if state in ("WAITING_FOR_USER", "S_ESCALATE") else task._next_state(doc)
-    check = manifest.transition(str(path), nxt) if nxt else None
+    # B220: the full transition check took 136 s on a large task; PreCompact allows 60. Before a compact it is skipped.
+    check = manifest.transition(str(path), nxt) if nxt and not quick else None
     others = [n for n in manifest.Ctx(doc).next_states(state or "") if n != nxt] if state not in ("WAITING_FOR_USER", "S_ESCALATE") else []
     repos = (doc.get("scope") or {}).get("repositories") or []
     trees = [w for w in (doc.get("workspace") or {}).get("worktrees") or [] if not w.get("removed_at")]
@@ -101,7 +102,17 @@ def build(path: Path, doc: dict) -> str:
                    f"{r.get('upstream_repo', '')}:{r.get('base_branch', '')} {str(r.get('baseline_commit') or '')[:10]}")
     say += ["", "## What is open"]
     blocks = [f for f in check.findings if f.severity == BLOCK and not f.approved_by] if check else []
-    say += [f"- {f.rule_id}: {f.message}" for f in blocks] or [f"- nothing blocks the move to {nxt}" if nxt else "- nothing"]
+    if quick and nxt:
+        say.append(f"- the move to {nxt} was not checked before the compact (it can take minutes): "
+                   f"`adlc task resume {tid}` after it lists what blocks")
+    else:
+        say += [f"- {f.rule_id}: {f.message}" for f in blocks] or [f"- nothing blocks the move to {nxt}" if nxt else "- nothing"]
+    deferred = [c for c in ((doc.get("review_round") or {}).get("comments") or [])
+                if isinstance(c, dict) and c.get("decision") == "deferred"]
+    if deferred:                                                         # I165: agreed points for their own task
+        say += ["", "## Review points for their own task"]
+        say += [f"- {c.get('id')} -> {c.get('follow_up')}: {c.get('summary')} (direction: {c.get('why') or '-'})"
+                for c in deferred]
     if open_gates:
         say.append(f"- gates not PASS: {', '.join(open_gates)}")
     stale = _stale(doc, commit)
@@ -130,7 +141,7 @@ def build(path: Path, doc: dict) -> str:
     return "\n".join(say) + "\n"
 
 
-def run(task_id: str | None, cwd: str | None = None, all_open: bool = False) -> Result:
+def run(task_id: str | None, cwd: str | None = None, all_open: bool = False, quick: bool = False) -> Result:
     res = Result("resume", inputs={"task": task_id or ""})
     if all_open:
         rows = [(tid, path, doc) for tid, path, doc in task._iter()
@@ -159,10 +170,12 @@ def run(task_id: str | None, cwd: str | None = None, all_open: bool = False) -> 
     if doc is None:
         res.add("TSK-001", BLOCK, err)
         return res.finish()
-    text = build(path, doc)
+    text = build(path, doc, quick)
     out = path.parent / "HANDOVER.md"
     out.write_text(text, encoding="utf-8")
-    workspace.active_file().write_text(path.parent.name + "\n", encoding="utf-8")
+    pinned = workspace.set_active(path.parent.name, cwd)        # B227: not from inside a task worktree
     res.inputs.update(manifest=str(path), handover=str(out))
-    res.add("TSK-009", INFO, f"{path.parent.name} is now the active task; hand-over at {out}\n\n{text}")
+    res.add("TSK-009", INFO, (f"{path.parent.name} is now the active task" if pinned else
+                              f"{path.parent.name} runs in its own worktree (the shared active task is unchanged)")
+            + f"; hand-over at {out}\n\n{text}")
     return res.finish()

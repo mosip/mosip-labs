@@ -16,7 +16,9 @@
   MAN-015  a gate in the template's `no_silent_na` is NOT_APPLICABLE without an attributed exception
   MAN-016  WARN: the task started on another ADLC Framework version than the one running now (read CHANGELOG.md between
            the two before the next transition; the task keeps its records)
-  MAN-017  tracker ticket: a move past INPUT_VALIDATION without a confirmed GitHub issue / Jira key or a human waiver
+  MAN-017  tracker ticket: a move past INPUT_VALIDATION without a confirmed GitHub issue / Jira key. The ticket cannot be
+           waived (a waiver on a task started before 1.8.0 still counts); a ticket recorded closed, or, from 1.8.0,
+           with no recorded state (`adlc tracker state`)
            (core/workflow.yaml tracker_guard); a key that does not fit its system; created_by_adlc without a
            create_tracker_item approval; both a key and a waiver; a posted closure comment without tracker_comment approval;
            pr.title not prefixed `<KEY>: ` (and leaving PR_CLOSEOUT without a recorded pr.title)
@@ -27,6 +29,7 @@
            accepted reason; a test suite no CI workflow runs (ci-coverage CIC-001) is refused on the same move
   MAN-020  at COMMIT_PR a bound deterministic gate is PASS but inputs_hash does not match the fields it reads now,
            or checked_at_commit is not the branch head; the staged change differs from the task worktree (MAN-022);
+           leaving COMMIT_PR for PR_CLOSEOUT, dco or branch_scope was not checked at the branch head;
            a tree-reading gate (build, unit_tests, diff_coverage,
            deterministic_validation, coding_standards, robustness, requirement_fit, test_integrity,
            migration_pairing, dependency_security, secrets, change_scope) is PASS but was not checked at that head
@@ -83,6 +86,20 @@ TRACKER_KEY = {
 }
 GITHUB_ITEM_URL = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/(\d+)", re.I)
 JIRA_ITEM_URL = re.compile(r"/browse/([A-Z][A-Z0-9]+-\d+)\b")
+
+
+TICKET_REQUIRED = "1.8.0"          # a task started on this version or later cannot waive its ticket
+
+
+REOPEN_FIX = ("yes -> the person runs adlc approval add --for reopen_tracker_item --scope <key>, reopen it (gh issue reopen / "
+              "Jira transition), then adlc tracker state --state open. No -> link another ticket, or create one on "
+              "approval create_tracker_item")
+
+
+def ticket_waived(doc: dict) -> bool:
+    """Only a task that started before 1.8.0 may still run on a waived ticket; subtasks are waived separately."""
+    from .version import started_before
+    return bool((doc.get("tracker") or {}).get("waived")) and started_before(doc, TICKET_REQUIRED)
 
 
 def tracker_identity(url: str = "", key: str = "", system: str = "") -> tuple[str, str]:
@@ -215,6 +232,10 @@ class Ctx:
         if gate in self.tpl.get("not_applicable_gates", {}) and gate not in self.tpl.get("required_gates", []) \
                 and gate not in NEVER_WAIVABLE:
             return True, ""                  # the template states why this type has nothing for the gate to measure
+        if gate in ("build", "unit_tests", "component_tests", "full_regression", "fresh_context_review"):
+            from . import comment_only
+            if comment_only.applies(doc):
+                return True, ""              # I185: every changed file is comments only; nothing for it to measure
         if "gate" in guard and gate in GUARD_WAIVABLE and any(
                 e.get("gate") == gate and not e.get("test_ids") and not e.get("removed_at") and not foreign(e)
                 and all(e.get(k) for k in APPROVAL_FIELDS) and exception_live(e, self.doc)
@@ -347,7 +368,13 @@ def _semantic(doc: dict, res: Result) -> None:
     for rec in doc.get("approvals", []) + doc.get("exceptions", []):
         missing = [k for k in APPROVAL_FIELDS if not rec.get(k)]
         if missing:
-            res.add("MAN-005", BLOCK, f"approval/exception for {rec.get('action', '?')} missing {', '.join(missing)}")
+            in_exc = rec in doc.get("exceptions", [])
+            res.add("MAN-005", BLOCK, f"{'exception' if in_exc else 'approval'} for {rec.get('action', '?')}"
+                                      f"{' on ' + str(rec.get('gate')) if in_exc and rec.get('gate') else ''} "
+                                      f"missing {', '.join(missing)}",
+                    remediation=f"the person retires the incomplete record: adlc approval remove --for "
+                                f"{rec.get('action', '?')} --approver <person> --reason <why>; then re-record it with "
+                                "every field if it is still needed")
         who = str(rec.get("approver", "")).lower()
         if rec.get("approver_type") == "agent" or who in agents or who.startswith("agent:"):
             res.add("MAN-010", BLOCK, f"{rec.get('action', '?')} approved by {rec.get('approver')!r}: "
@@ -367,6 +394,10 @@ def _tracker(doc: dict, res: Result, agents: set[str]) -> None:
     key, system, waived = t.get("key"), t.get("system"), t.get("waived")
     if key and waived:
         res.add("MAN-017", BLOCK, f"tracker has both key {key} and a waiver: keep the one that is true")
+    if waived and not ticket_waived(doc):
+        res.add("MAN-017", BLOCK, "the task's ticket cannot be waived, only its subtasks",
+                remediation="link the GitHub issue / Jira item, or create one on approval create_tracker_item, then "
+                            "adlc tracker link")
     if key:
         if system not in TRACKER_KEY:
             res.add("MAN-017", BLOCK, f"tracker.key {key} without tracker.system github|jira",
@@ -414,7 +445,7 @@ def subtask_kinds(ctx: Ctx) -> list[str]:
 def _subtask_guard(ctx: Ctx, src: str | None, to_state: str, res: Result) -> None:
     """Past GITHUB_PLANNING: one subtask per kind; at DONE: every subtask closed with a comment or declined."""
     t = ctx.doc.get("tracker") or {}
-    if t.get("waived") or to_state not in ctx.wf["states"]:
+    if ticket_waived(ctx.doc) or to_state not in ctx.wf["states"]:
         return
     subs = t.get("subtasks") or []
     if "GITHUB_PLANNING" in ctx.path and ctx.idx(to_state) > ctx.idx("GITHUB_PLANNING") and not t.get("subtasks_waived"):
@@ -443,10 +474,10 @@ def title_has_key(title: str, key: str) -> bool:
 
 
 def pr_title_problem(doc: dict, title: str | None) -> str:
-    """'' when the title is fine (or the ticket was waived); otherwise what is wrong."""
+    """'' when the title is fine (or an old task's ticket was waived); otherwise what is wrong."""
     t = doc.get("tracker") or {}
-    if t.get("waived") or not t.get("key"):
-        return "" if t.get("waived") else "no tracker.key yet (INPUT_VALIDATION)"
+    if ticket_waived(doc) or not t.get("key"):
+        return "" if ticket_waived(doc) else "no tracker.key yet (INPUT_VALIDATION)"
     if not title:
         return f"no PR title: pass --title \"{t['key']}: <summary>\""
     if not title_has_key(title, t["key"]):
@@ -454,12 +485,24 @@ def pr_title_problem(doc: dict, title: str | None) -> str:
     return ""
 
 
+def commit_subject_problem(doc: dict, subject: str | None) -> str:
+    """'' when the commit subject is `<KEY>: <summary>` like the PR title (or an old task's ticket was waived)."""
+    t = doc.get("tracker") or {}
+    if ticket_waived(doc) or not t.get("key"):
+        return "" if ticket_waived(doc) else "no tracker.key yet (INPUT_VALIDATION)"
+    if subject is None:
+        return f"the commit message cannot be read: it must start with \"{t['key']}: <summary>\""
+    if not title_has_key(subject, t["key"]):
+        return f"commit subject {subject[:60]!r} must start with the tracker key: \"{t['key']}: <summary>\""
+    return ""
+
+
 def pr_body_problem(doc: dict, body: str | None) -> str:
     """'' when the PR body links the ticket (its URL or key, e.g. `Closes #185` / `Refs INJIVER-1386`) or it was waived."""
     from .branch import key_pattern
     t = doc.get("tracker") or {}
-    if t.get("waived") or not t.get("key"):
-        return "" if t.get("waived") else "no tracker.key yet (INPUT_VALIDATION)"
+    if ticket_waived(doc) or not t.get("key"):
+        return "" if ticket_waived(doc) else "no tracker.key yet (INPUT_VALIDATION)"
     if body is None:
         return f"no PR body: pass --body / --body-file that links {t['key']} (templates/pr-template.md)"
     if not ((t.get("url") and t["url"] in body) or key_pattern(t["key"]).search(body)):
@@ -579,7 +622,7 @@ def next_report(manifest_path: str) -> Result:
         lines = [f"ok  {_guard_text(g)}" if ctx.holds(g)[0] else f"NOT {_guard_text(g)}{_producer(g)}{_approval_hint(g)}"
                  for g in guards]
         if ctx.wf.get("tracker_guard") and ctx.idx(to) > ctx.idx(ctx.wf.get("tracker_guard_after", "INPUT_VALIDATION")):
-            lines.append(f"{'ok ' if ctx.holds(ctx.wf['tracker_guard'])[0] else 'NOT'} tracker ticket or waiver")
+            lines.append(f"{'ok ' if ctx.holds(ctx.wf['tracker_guard'])[0] else 'NOT'} tracker ticket linked and confirmed")
         need = packets.PACKET_FOR.get(to)
         if need:
             lines.append(f"{'ok ' if packets.packet_path(manifest_path, need).is_file() else 'NOT'} packets/{need}.md")
@@ -594,6 +637,8 @@ def next_report(manifest_path: str) -> Result:
         default = ctx.default_next(src or "")
         mark = " default" if to == default else ""
         res.add("NXT-001", INFO, f"{src} -> {to}: {verdict}{mark}" + "".join(f"\n      {x}" for x in lines))
+        if to == "COMMIT_PR":
+            res.add("NXT-006", INFO, COMMIT_LINE)
     default = ctx.default_next(src or "")
     if default and default in ready:
         ready.remove(default)
@@ -617,7 +662,19 @@ def _tracker_guard(ctx: Ctx, src: str | None, to_state: str, res: Result) -> Non
         res.add("MAN-017", BLOCK, f"no tracker ticket for {to_state} (from {src}): {why}",
                 remediation="INPUT_VALIDATION: find the GitHub issue / Jira item (request, branch, commits, search) and "
                             "have the user confirm it; else ask GitHub or Jira, draft it, create it on approval "
-                            "create_tracker_item; or record the user's waiver with a reason (tracker.waived)")
+                            "create_tracker_item. The ticket cannot be waived, only its subtasks")
+        return
+    t = ctx.doc.get("tracker") or {}
+    if ticket_waived(ctx.doc) or ctx.idx(to_state) > ctx.idx("COMMIT_PR"):       # a merged PR may close the ticket
+        return
+    from .version import started_on
+    state, key = t.get("state"), t.get("key")
+    if state == "closed":
+        res.add("MAN-017", BLOCK, f"ticket {key} is closed: ask the person whether to reopen it", remediation=REOPEN_FIX)
+    elif state != "open" and started_on(ctx.doc, TICKET_REQUIRED):
+        res.add("MAN-017", BLOCK, f"it is not recorded whether ticket {key} is open or closed",
+                remediation="adlc tracker state (reads a GitHub issue itself; for Jira add --state open|closed, closed when "
+                            "its status category is Done)")
 
 
 def _over_budget(manifest_path: str, doc: dict, res: Result) -> None:
@@ -733,7 +790,7 @@ def _gate_home(name: str) -> str:
     return ""
 
 
-def _required_gates(ctx: Ctx, res: Result, rule: str = "MAN-012") -> None:
+def _required_gates(ctx: Ctx, res: Result, rule: str = "MAN-012", manifest_path: str = "") -> None:
     excepted = {e.get("gate") for e in ctx.doc.get("exceptions", [])
                 if all(e.get(k) for k in APPROVAL_FIELDS) and not e.get("test_ids") and not e.get("removed_at")
                 and not foreign(e) and exception_live(e, ctx.doc)}
@@ -749,11 +806,36 @@ def _required_gates(ctx: Ctx, res: Result, rule: str = "MAN-012") -> None:
             continue
         if name in excepted and name not in NEVER_WAIVABLE:
             continue
+        from .exceptions import repo_standing
+        carried = repo_standing(ctx.doc, name)
+        if carried:
+            res.add("MAN-028", INFO, f"required gate {name} is covered by the repository exception {carried['from_task']} "
+                                     f"recorded ({carried['approver']}, follow-up {carried['follow_up']}): this task "
+                                     f"changes nothing under {carried['scope']}")
+            continue
         home = _gate_home(name)
         detail = f" ({ctx.doc.get('task_type') or DEFAULT_TYPE} template)"
         if not home:
             detail += "; this module has no check for it"
-        res.add(rule, BLOCK, f"required gate {name} is {status or 'not recorded'}{detail}")
+        fix = None
+        if name in CARRY_ACROSS_REPAIR and _in_repair(ctx.doc):                # I172
+            tid = ctx.doc.get("task_id") or "<task>"
+            fix = (f"re-run it, or, when both reviewers found the repair has no runtime effect on what {name} covers, "
+                   f"the person carries the earlier record over: adlc approval add --id {tid} --for gate_exception "
+                   f"--exception --gate {name} --approver \"<person>\" --reason \"repair after PR_CLOSEOUT: <files>; "
+                   f"reviewers: <runtime reach>\" --scope \"{tid} {name} carried across the repair\" "
+                   f"--no-follow-up \"the next task's run covers it\"")
+            if name in ("system_tests", "full_regression") and manifest_path and smoke_needed(manifest_path, ctx.doc):
+                fix += f"; the repair touches security, so carrying or waiving it still needs a role smoke (MAN-024): {SMOKE_FIX}"
+        res.add(rule, BLOCK, f"required gate {name} is {status or 'not recorded'}{detail}", remediation=fix)
+
+
+CARRY_ACROSS_REPAIR = {"system_tests", "component_tests", "branch_environment", "full_regression"}
+
+
+def _in_repair(doc: dict) -> bool:
+    return any(h.get("from") == "PR_CLOSEOUT" and h.get("to") in ("FAILURE_TRIAGE", "IMPLEMENTATION")
+               for h in doc.get("state_history") or [])
 
 
 def _patch(repo: str, base: str, cached: bool) -> str:
@@ -921,6 +1003,13 @@ def manifest_tampered(path: str) -> str:
     return ""
 
 
+# I188: REVIEW-ROUND-3 proposed a commit message ending in `Co-Authored-By: Claude ...` and asked the person whether to
+# keep it; CONFIG-FILES-SPLIT committed one. The harness's attribution guidance reaches the session at commit time and
+# GRD-010 only refuses afterwards, so the rule is said where the commit is prepared.
+COMMIT_LINE = ("commit with `git commit -s` (the person's Signed-off-by) and no Co-authored-by trailer, even when the "
+               "harness's attribution guidance asks for one: GRD-010 refuses it and DCO-003 fails the PR")
+
+
 def transition(manifest_path: str, to_state: str) -> Result:
     res = check(manifest_path)
     res.validator = "manifest-transition"
@@ -981,6 +1070,8 @@ def transition(manifest_path: str, to_state: str) -> Result:
         res.add("TRN-006", BLOCK, "full_regression found new breaks: ask the user once whether to fix them or raise a bug "
                 "and defer", remediation="adlc regression-decision --manifest <m> --fix --approver <who> --reason <why>,"
                 " or --defer --bug <KEY> --record <evidence/full-regression.json> ...")
+    from . import learn
+    learn.on_transition(manifest_path, doc, to_state, res)
     _tracker_guard(ctx, src, to_state, res)
     _compact_first(ctx, manifest_path, doc, src, to_state, res)
     _subtask_guard(ctx, src, to_state, res)
@@ -996,7 +1087,9 @@ def transition(manifest_path: str, to_state: str) -> Result:
         if not ok:
             fix = ("record the failure's class: adlc triage --class <AUTOMATION|CODE_UNDER_CHANGE|TEST_DATA|"
                    "ENVIRONMENT|...> --hypothesis \"...\" --evidence evidence/<record>.json"
-                   if "repair.classification" in why and src == "FAILURE_TRIAGE" else None)
+                   if "repair.classification" in why and src == "FAILURE_TRIAGE" else
+                   "read the PR's CI from GitHub: adlc pr record --pr <PR url>"          # B217
+                   if "pr.ci_status" in why or "pr.unresolved_threads" in why else None)
             res.add("MAN-007" if guard in extra else "TRN-002", BLOCK, f"guard not met for {to_state}: {why}",
                     remediation=fix)
     if src == "FRESH_CONTEXT_REVIEW" and to_state == "SYSTEM_TEST_EXECUTION":
@@ -1008,7 +1101,7 @@ def transition(manifest_path: str, to_state: str) -> Result:
     if to_state == "IMPLEMENTATION_REVIEW" and ctx.idx(src) < ctx.idx(to_state):
         _consolidation_evidence(manifest_path, doc, res)
     if to_state == "COMMIT_PR":
-        _required_gates(ctx, res)
+        _required_gates(ctx, res, manifest_path=manifest_path)
         from . import freshness
         freshness.enforce(doc, res)
         _worktree_agrees(doc, res)
@@ -1026,6 +1119,9 @@ def transition(manifest_path: str, to_state: str) -> Result:
         _helm_rendered(manifest_path, doc, res)
         _practice(doc, res, manifest_path)
         _deferred_here(manifest_path, doc, res)
+    if src == "COMMIT_PR" and to_state == "PR_CLOSEOUT":
+        from . import freshness
+        freshness.enforce_push(doc, res)
     if to_state == "IMPLEMENTATION":
         _as_built(manifest_path, doc, res)
     if src == "INTAKE":
@@ -1294,16 +1390,41 @@ def _base_tree(repo: str, base: str) -> Path | None:
     return dest
 
 
+def _repo_renames(repo: str, base: str) -> dict[str, str]:
+    """B187: moved path -> path at base, both as the practice scans name them (relative to `repo` for the branch, to
+    the archive root, the git top, for the base). {} when git cannot say."""
+    from .gitio import rename_sources, top
+    try:
+        root = top(repo)
+        prefix = Path(repo).resolve().relative_to(root.resolve()).as_posix()
+        pairs = rename_sources(repo, base)
+    except (RuntimeError, OSError, ValueError):
+        return {}
+    lead = "" if prefix in ("", ".") else prefix + "/"
+    return {new[len(lead):]: old for new, old in pairs.items() if new.startswith(lead)}
+
+
 def _keys(message: str) -> set[str]:
     return {k.strip() for k in message.split(":", 1)[-1].split(",") if k.strip()}
 
 
-def _only_new(findings: list, base_findings: list, base: str) -> list:
+def _renamed(message: str, renames: dict[str, str]) -> str:
+    """B187: the message as the base scan wrote it, when it names a file this task moved (`<path>: ...`)."""
+    name, sep, rest = message.partition(": ")
+    return f"{renames[name]}{sep}{rest}" if sep and name in renames else message
+
+
+def _only_new(findings: list, base_findings: list, base: str, renames: dict[str, str] | None = None) -> list:
     """BLOCK findings this task introduced; ones already present at `base` become WARN (history, a follow-up).
 
     A finding is pre-existing when the base scan reports the same rule and message. ROLE-001 lists keys, so only the
     keys missing on the branch but present on the base are compared, and the finding keeps just the new keys.
+
+    B187: `renames` (moved path -> its path at base, `gitio.rename_sources`) lets a finding in a moved file match the
+    base finding under the file's old name, as robustness and coding-standards already do. Without it, a service
+    merge that moves a whole module blocked COMMIT_PR on every finding the module already had.
     """
+    renames = renames or {}
     seen = {(f.rule_id, f.message) for f in base_findings if f.severity == BLOCK}
     base_roles = set().union(*[_keys(f.message) for f in base_findings if f.rule_id == "ROLE-001"] or [set()])
     out = []
@@ -1320,6 +1441,10 @@ def _only_new(findings: list, base_findings: list, base: str) -> list:
         elif (f.rule_id, f.message) in seen:
             f.severity = WARN
             f.message += f" (already on base {base[:12]}: not introduced by this task)"
+        elif (f.rule_id, _renamed(f.message, renames)) in seen:
+            f.severity = WARN
+            old = _renamed(f.message, renames).partition(": ")[0]
+            f.message += f" (already on base {base[:12]} as {old}, moved by this task: not introduced by it)"
         out.append(f)
     return out
 
@@ -1364,7 +1489,8 @@ def _practice(doc: dict, res: Result, manifest_path: str = "") -> None:
         probe = run(path, decisions)
         base = _repo_base(doc, entry)
         tree = _base_tree(path, base) if base else None
-        found = _only_new(probe.findings, run(str(tree), decisions).findings, base) if tree is not None             else [f for f in probe.findings if f.severity == BLOCK]
+        found = (_only_new(probe.findings, run(str(tree), decisions).findings, base, _repo_renames(path, base))
+                 if tree is not None else [f for f in probe.findings if f.severity == BLOCK])
         res.findings.extend(_rule_approved(manifest_path, found))
 
 
@@ -1482,6 +1608,26 @@ def _refactor_smoke(manifest_path: str, doc: dict, res: Result) -> None:
     from .systest import BEHAVIOUR_PRESERVING
     if doc.get("task_type") not in BEHAVIOUR_PRESERVING or not _waived_suite_gates(doc):
         return
+    if not touches_security(doc):
+        return
+    if not smoke_proved(manifest_path):
+        res.add("MAN-024", BLOCK, "refactor touches security or exception handling and waives system_tests or full_regression: "
+                "record a real-stack smoke that asserts 401/403", remediation=SMOKE_FIX)
+
+
+SMOKE_FIX = ("adlc run --kind smoke --expect 401 --expect 403 --out <task>/evidence/smoke.json -- "
+             "<script that calls the stack and exits non-zero when a status differs>")
+
+
+def smoke_needed(manifest_path: str, doc: dict) -> bool:
+    """I173: whether waiving or carrying the suite would still leave MAN-024 asking for a role smoke, so the person
+    is told with the waiver line, not after it."""
+    from .systest import BEHAVIOUR_PRESERVING
+    return (doc.get("task_type") in BEHAVIOUR_PRESERVING and touches_security(doc)
+            and not smoke_proved(manifest_path))
+
+
+def touches_security(doc: dict) -> bool:
     touched = False
     for entry in (doc.get("scope") or {}).get("repositories") or []:
         path = entry.get("path") or ""
@@ -1498,22 +1644,35 @@ def _refactor_smoke(manifest_path: str, doc: dict, res: Result) -> None:
             continue
         if any(re.search(r"(?i)(security|exception|auth)", p) for p in names):
             touched = True
-    if not touched:
-        return
+    return touched
+
+
+def smoke_proved(manifest_path: str) -> bool:
     folder = Path(manifest_path).parent / "evidence"
-    proved = False
-    if folder.is_dir():
-        for path in list(folder.glob("smoke*.json")) + list(folder.glob("system-tests*.json")):
-            try:
-                text = path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            if "401" in text or "403" in text:
-                proved = True
-    if not proved:
-        res.add("MAN-024", BLOCK, "refactor touches security or exception handling and waives system_tests or full_regression: "
-                "record a real-stack smoke that asserts 401/403",
-                remediation="adlc run --kind system --out <task>/evidence/smoke.json -- <suite with a role-negative case>")
+    if not folder.is_dir():
+        return False
+    return any(_smoke_proves(p) for p in list(folder.glob("smoke*.json")) + list(folder.glob("system-tests*.json")))
+
+
+def _smoke_proves(path: Path) -> bool:
+    """B219: a passing `adlc run` record holds the command and exit code, not the output. It proves 401/403 when it
+    names them (--expect, or on its command line) and passed; a system-tests record still counts by its text."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    try:
+        rec = json.loads(text)
+    except ValueError:
+        rec = None
+    if isinstance(rec, dict) and "exit_code" in rec:
+        if rec.get("exit_code") != 0 or rec.get("role") == "baseline":
+            return False
+        named = set(map(str, rec.get("expects") or [])) | set(re.findall(r"\b40[13]\b", str(rec.get("command") or "")))
+        if named & {"401", "403"}:
+            return True
+        return path.name.startswith("system-tests") and ("401" in text or "403" in text)
+    return "401" in text or "403" in text
 
 
 LOOP_WARN_ROUND, LOOP_STOP_ROUND = 2, 3
@@ -1557,7 +1716,10 @@ def apply(manifest_path: str, to_state: str, note: str = "") -> Result:
     """Check the transition and, only if it passes, record it. The single way state moves."""
     from .records import manifest_lock
     with manifest_lock(manifest_path):
-        return _apply_locked(manifest_path, to_state, note)
+        res = _apply_locked(manifest_path, to_state, note)
+    if to_state == "COMMIT_PR" and res.status == "PASS":
+        res.add("NXT-006", INFO, COMMIT_LINE)          # I188
+    return res
 
 
 def _apply_locked(manifest_path: str, to_state: str, note: str = "") -> Result:

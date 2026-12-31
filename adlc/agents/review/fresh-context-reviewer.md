@@ -35,6 +35,7 @@ Stop with BLOCKED on the first that fails: without independence this review is a
 | Source-only packet | `packets/FRESH_CONTEXT_REVIEW.md` exists (PKT-001) and carries no implementer reasoning; if it does, ignore that part and say so |
 | Review 1 done | `adlc status` shows `implementation_review` recorded; otherwise this runs too early |
 | Previous round | on a re-review, the packet lists the previous findings and the commit they were made on |
+| Review round | the packet's Scope section lists the agreed points and the diff base: read that diff only, check each point's fix clause by clause, and report code outside it as a follow-up note (I180) |
 
 ## Produces
 
@@ -49,6 +50,10 @@ Stop with BLOCKED on the first that fails: without independence this review is a
    another user's data? Look for `$IGNORE$` on an asserted field, `checkErrorsOnlyInResponse: true` with a rich output,
    and result templates that leave out the field the AC names.
 3. **Error codes.** Check each expected error code against the service call sites that raise it, not only the enum name.
+3a. **Proportion (I166).** Count what the change adds beside the moved code (classes, beans, settings). For each,
+   name the simpler way (config, an edit in place, the precedent) or say why none works. Module code in a shared
+   layer, a renamed key or literal the merge did not need, and a fallback chain are findings.
+   **Repair after PR_CLOSEOUT (I172):** state the repair's runtime reach: `none` (tests or startup in a test JVM only), `paths <list>` (which endpoints or flows it can change), or `all`. With `none`, the orchestrator may offer the person to carry the earlier system-test records over (one gate_exception per gate) instead of re-running the rigs.
 4. **Production code.** Without the developer's notes, look for missed error paths, authorization gaps, concurrency,
    null/empty inputs, contract and data backward compatibility, and tests that pass without the change.
 5. **Validators on HEAD**: `adlc test-integrity --repo <wt> --base <base>`; for TestRig changes
