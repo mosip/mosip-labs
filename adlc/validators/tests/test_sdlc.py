@@ -423,7 +423,8 @@ def test_specialist_states_need_the_specialists_packet(tmp_path):
         specialist(tmp_path, "ACCEPTANCE_REVIEW", agent=real)
         assert manifest.transition(write(tmp_path, d), "IMPACT_ANALYSIS").status == "PASS", real
     # non-code task types keep 0.6.0 behaviour
-    d = doc(task_type="documentation", current_state="IMPACT_ANALYSIS")
+    d = doc(task_type="documentation", current_state="INPUT_VALIDATION",
+            gates=[{"gate": "input_readiness", "status": "PASS"}])
     assert "PKT-001" not in ids(manifest.transition(write(tmp_path / "packets", d), "IMPLEMENTATION_PLAN"))
 
 
@@ -555,7 +556,9 @@ def test_commit_needs_every_template_gate(tmp_path):
 
 def test_documentation_path_has_no_regression_or_second_review(tmp_path):
     ctx = manifest.Ctx({"task_type": "documentation"})
-    assert ctx.next_states("IMPACT_ANALYSIS") == ["IMPLEMENTATION_PLAN"]          # no DESIGN / TESTCASE_* states
+    assert ctx.next_states("INPUT_VALIDATION") == ["IMPLEMENTATION_PLAN"]        # no IMPACT_ANALYSIS, DESIGN, or TESTCASE_*
+    assert "DETERMINISTIC_VALIDATION" not in ctx.path and "GITHUB_PLANNING" not in ctx.path
+    assert "KNOWLEDGE_UPDATE" not in ctx.path
     assert ctx.next_states("IMPLEMENTATION_REVIEW") == ["IMPLEMENTATION", "QUALITY_GATE"]
     d = doc(task_type="documentation", current_state="IMPLEMENTATION_REVIEW",
             reviews={"implementation_review": "PASS", "fresh_context_review": "NOT_STARTED"},
@@ -2044,7 +2047,7 @@ def test_impact_refused_until_requirement_clarity(tmp_path):
 def test_docs_and_incidents_do_not_need_clarity_gate(tmp_path):
     d = doc(task_type="documentation", current_state="INPUT_VALIDATION",
             gates=[{"gate": "input_readiness", "status": "PASS"}])
-    assert manifest.transition(write(tmp_path, d), "IMPACT_ANALYSIS").status == "PASS"
+    assert manifest.transition(write(tmp_path, d), "IMPLEMENTATION_PLAN").status == "PASS"
     d = doc(task_type="incident", risk_tier="L0", current_state="INPUT_VALIDATION")
     assert manifest.transition(write(tmp_path, d), "IMPACT_ANALYSIS").status == "PASS"
 
@@ -2197,6 +2200,10 @@ def test_task_queue_new_status_resume(tmp_path, monkeypatch):
     assert (tmp_path / "t1-copy/task-manifest.json").is_file()
     waiting["current_state"] = "INTAKE"
     waiting.pop("resume_state", None)
+    (tmp_path / "t1" / "task-manifest.json").write_text(json.dumps(waiting), encoding="utf-8")
+    started = task.run("start", "t1")
+    assert started.status == "FAIL" and "confirm_path" in started.to_text()
+    waiting["approvals"] = [{"action": "confirm_path", **HUMAN}]
     (tmp_path / "t1" / "task-manifest.json").write_text(json.dumps(waiting), encoding="utf-8")
     started = task.run("start", "t1")
     assert started.status == "PASS" and "TSK-007" in ids(started) and "INPUT_VALIDATION" in started.to_text()
@@ -3145,3 +3152,70 @@ def test_missing_checkout_and_escalation_gap(tmp_path, monkeypatch):
     assert manifest.gaps(paused) == ["resume_state absent"]
     escalated = write(tmp_path, doc(current_state="S_ESCALATE", resume_state="IMPACT_ANALYSIS"), "esc.json")
     assert "leaving S_ESCALATE" in "\n".join(manifest.gaps(escalated))
+
+
+def test_alias_task_types_walk_the_existing_template(tmp_path):
+    from adlc import slices, task
+    pairs = {
+        "story-development": "feature",
+        "functional-issue-fix": "bug-fix",
+        "security-issue-fix": "bug-fix",
+        "performance-issue-fix": "bug-fix",
+        "test-case-development": "test-automation",
+    }
+    for alias, canonical in pairs.items():
+        assert alias in task.KNOWN_TYPES
+        assert manifest.load_template(alias)["path"] == manifest.load_template(canonical)["path"]
+        assert slices.workflow_hash(alias) == slices.workflow_hash(canonical)
+        tier = "L3" if alias == "security-issue-fix" else "L2"
+        checked = manifest.check(write(tmp_path, doc(task_type=alias, risk_tier=tier, current_state="INTAKE"), f"{alias}.json"))
+        assert "MAN-013" not in ids(checked)
+    low = manifest.check(write(tmp_path, doc(task_type="security-issue-fix", risk_tier="L2", current_state="INTAKE"), "sec-low.json"))
+    assert "MAN-013" in ids(low)
+
+
+def test_test_case_run_stops_at_the_report_and_cannot_implement(tmp_path):
+    ctx = manifest.Ctx({"task_type": "test-case-run"})
+    assert "IMPLEMENTATION" not in ctx.path
+    assert "COMMIT_PR" not in ctx.path
+    assert ctx.next_states("INPUT_VALIDATION") == ["SYSTEM_TEST_EXECUTION"]
+    assert ctx.next_states("SYSTEM_TEST_EXECUTION") == ["FAILURE_TRIAGE", "FINAL_REPORT"]
+    assert ctx.next_states("FAILURE_TRIAGE") == ["SYSTEM_TEST_EXECUTION", "FINAL_REPORT"]
+    d = doc(task_type="test-case-run", risk_tier="L1", current_state="INPUT_VALIDATION")
+    res = manifest.transition(write(tmp_path, d), "IMPLEMENTATION")
+    assert res.status == "FAIL"
+    assert "TRN-001" in ids(res)
+    triage = doc(task_type="test-case-run", risk_tier="L1", current_state="FAILURE_TRIAGE",
+                 repair={"attempt_count": 0, "dev_attempt_count": 0, "attempt_history": [], "classification": ""})
+    blocked = manifest.transition(write(tmp_path, triage, "triage.json"), "FINAL_REPORT")
+    assert blocked.status == "FAIL" and "repair.classification" in blocked.to_text()
+    triage["repair"]["classification"] = "ENVIRONMENT"
+    assert manifest.transition(write(tmp_path, triage, "triage-ok.json"), "FINAL_REPORT").status == "PASS"
+
+
+def test_intake_shows_the_path_and_waits_for_confirmation(tmp_path):
+    from adlc import records
+    d = doc(current_state="INTAKE")
+    path = write(tmp_path, d)
+    shown = records.status(path)
+    assert "path: " in shown.to_text() and "IMPLEMENTATION" in shown.to_text()
+    assert "model for this state:" in shown.to_text()
+    blocked = manifest.transition(path, "INPUT_VALIDATION")
+    assert blocked.status == "FAIL" and "confirm_path" in blocked.to_text()
+    d["approvals"] = [{"action": "confirm_path", **HUMAN}]
+    assert manifest.transition(write(tmp_path, d, "confirmed.json"), "INPUT_VALIDATION").status == "PASS"
+
+
+def test_intake_can_skip_only_an_optional_state(tmp_path):
+    from adlc import records
+    path = write(tmp_path, doc(current_state="INTAKE", task_type="feature"))
+    refused = records.skip_state(path, "IMPLEMENTATION_REVIEW", "mohan", "shorten the run")
+    assert refused.status == "FAIL"
+    skipped = records.skip_state(path, "KNOWLEDGE_UPDATE", "mohan", "no knowledge change")
+    assert skipped.status == "PASS", skipped.to_text()
+    shown = records.status(path).to_text()
+    assert "KNOWLEDGE_UPDATE" not in shown.split("path: ", 1)[1].splitlines()[0]
+    assert "IMPLEMENTATION_REVIEW" in shown
+    onboard = write(tmp_path, doc(current_state="INTAKE", task_type="module-onboarding", risk_tier="L1"), "onboard.json")
+    blocked = records.skip_state(onboard, "KNOWLEDGE_UPDATE", "mohan", "skip drafts")
+    assert blocked.status == "FAIL" and "onboarding_baseline" in blocked.to_text()

@@ -17,7 +17,7 @@ import shutil
 import subprocess
 
 from . import pack
-from .manifest import TEMPLATES
+from .manifest import TEMPLATES, canonical_type
 from .result import BLOCK, INFO, WARN, Result
 
 ALIASES = {"devops": "release"}          # `needed_for: [devops changes]` -> the release template
@@ -62,13 +62,19 @@ def _active_type() -> str | None:
 def run(only: list[str] | None = None, task_type: str | None = None) -> Result:
     spec = pack.merged_tools()["capabilities"]
     task_type = task_type or _active_type()
+    probe_type = canonical_type(task_type) if task_type else None
     res = Result("tools", inputs={"pack": pack.active_id(), "task_type": task_type or ""})
     for name, cap in spec.items():
         if only and name not in only:
             continue
         limited = _types_named(cap.get("needed_for", []))
-        if task_type and not only and limited is not None and task_type not in limited:
+        if probe_type and not only and limited is not None and probe_type not in limited:
             res.add("TOOL-003", INFO, f"{name}: not probed, needed for {', '.join(sorted(limited))} only")
+            continue
+        needed = " ".join(map(str, cap.get("needed_for", [])))
+        if probe_type == "documentation" and not only and (
+                "DETERMINISTIC_VALIDATION" in needed or "SYSTEM_TEST_EXECUTION" in needed):
+            res.add("TOOL-003", INFO, f"{name}: not probed, a documentation task does not build or run system tests")
             continue
         check = cap.get("check", {})
         steps = "\n".join(f"  {i}. {s}" for i, s in enumerate(cap.get("enable", []), 1))

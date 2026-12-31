@@ -1,0 +1,11 @@
+task_type: test-case-run
+risk_tier: L1
+summary: Run the module's existing suites on the named environment and write the report. No code edit and no pull request.
+path: [S0_BOOTSTRAP_CHECK, INTAKE, INPUT_VALIDATION, SYSTEM_TEST_EXECUTION, FAILURE_TRIAGE, FINAL_REPORT, DONE]
+required_gates: [system_tests, branch_environment, token_budget]
+not_applicable_gates:
+  full_regression: this task runs the suites and records the result; it does not change code, so there is no base-versus-branch comparison to make
+notes: >-
+  IMPLEMENTATION is not on this path. A passing run goes to the report. A failing suite moves to FAILURE_TRIAGE,
+  classifies the result, and then the report records it. An environment or test-data failure can re-run the suites.
+  Writing or changing a test is test-case-development or test-automation, not this type.

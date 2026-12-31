@@ -35,6 +35,7 @@ import re
 from pathlib import Path
 
 from . import systest
+from .manifest import canonical_type
 from .result import BLOCK, INFO, WARN, Result
 from .usage import DUMP_RX, load_budget
 
@@ -128,7 +129,7 @@ def _has_exception(doc: dict, gate: str) -> bool:
 
 
 def _require_depsec(manifest_path: str, doc: dict, res: Result) -> None:
-    if (doc.get("task_type") or "") not in DEPSEC_TYPES:
+    if canonical_type(doc.get("task_type") or "") not in DEPSEC_TYPES:
         return
     if _has_exception(doc, "dependency_security"):
         return
@@ -266,7 +267,7 @@ def _records(folder: Path, pattern: str) -> list[dict]:
 
 
 def _require_full_regression(manifest_path: str, doc: dict, res: Result) -> None:
-    if (doc.get("task_type") or "") not in systest.CODE_TYPES or _has_exception(doc, "full_regression"):
+    if canonical_type(doc.get("task_type") or "") not in systest.CODE_TYPES or _has_exception(doc, "full_regression"):
         return
     folder = Path(manifest_path).resolve().parent / "evidence"
     records = [r for r in _records(folder, "full-regression*.json")
@@ -301,7 +302,7 @@ def _known_agents() -> set[str]:
 
 
 def _require_specialist_packet(manifest_path: str, state: str, doc: dict, res: Result) -> None:
-    if (doc.get("task_type") or "") not in systest.CODE_TYPES:
+    if canonical_type(doc.get("task_type") or "") not in systest.CODE_TYPES:
         return
     before = len(res.findings)
     _require_packet(manifest_path, state, doc, res, why=f"leaving {state}")
@@ -393,7 +394,7 @@ def enforce(manifest_path: str, to_state: str, doc: dict, res: Result) -> None:
     src = doc.get("current_state")
     if src == "IMPACT_ANALYSIS":
         _open_questions(manifest_path, doc, res)
-    if to_state == "IMPLEMENTATION" and (doc.get("task_type") or "") in systest.BEHAVIOUR_PRESERVING:
+    if to_state == "IMPLEMENTATION" and canonical_type(doc.get("task_type") or "") in systest.BEHAVIOUR_PRESERVING:
         _baseline_unit(manifest_path, doc, res)
     if src == "DESIGN":
         _require_packet(manifest_path, "DESIGN", doc, res, why="leaving DESIGN")
@@ -403,7 +404,7 @@ def enforce(manifest_path: str, to_state: str, doc: dict, res: Result) -> None:
         _require_system_tests(manifest_path, doc, res, to_triage=to_state == "FAILURE_TRIAGE")
     if src == "QUALITY_GATE" and to_state == "COMMIT_PR":
         _require_full_regression(manifest_path, doc, res)
-    task_type = doc.get("task_type") or ""
+    task_type = canonical_type(doc.get("task_type") or "")
     if to_state == "IMPLEMENTATION_PLAN" and task_type == "bug-fix":
         _require_reproduction(manifest_path, res)
     if to_state == "IMPLEMENTATION" and task_type == "bug-fix-fast":

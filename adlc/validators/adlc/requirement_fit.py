@@ -77,7 +77,8 @@ def run(repo: str, base: str, manifest_path: str) -> Result:
         changed = changed_files(root, base)
     except (OSError, ValueError, RuntimeError) as e:
         return Result.not_run("requirement-fit", str(e))
-    task_type = doc.get("task_type") or "test-automation"
+    from .manifest import canonical_type
+    task_type = canonical_type(doc.get("task_type") or "test-automation")
     if task_type not in STORY_TASKS:
         return res.finish()
     acs = (doc.get("requirements") or {}).get("acceptance_criteria") or []

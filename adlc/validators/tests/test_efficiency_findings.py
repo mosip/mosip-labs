@@ -240,6 +240,19 @@ def test_1_tools_skips_capabilities_for_other_task_types(monkeypatch):
     assert tools.run(only=["helm"], task_type="dependency-upgrade").status == "FAIL"   # asked for by name: probed
 
 
+def test_documentation_tools_skip_the_build(monkeypatch):
+    spec = {"capabilities": {
+        "java21": {"needed_for": ["DETERMINISTIC_VALIDATION", "QUALITY_GATE"],
+                   "check": {"command": "definitely-not-java -version"}},
+        "git": {"needed_for": ["REPO_READY", "COMMIT_PR"], "check": {"command": "git --version", "expect": "git"}},
+    }}
+    monkeypatch.setattr(tools.pack, "merged_tools", lambda: spec)
+    res = tools.run(task_type="documentation")
+    assert res.status == "PASS", res.to_text()
+    assert "TOOL-003" in ids(res) and "TOOL-001" not in ids(res)
+    assert tools.run(task_type="bug-fix").status == "FAIL"
+
+
 # --- #10 / #23: gates checked when their own state ends; no triage without a failure --------------------------------
 
 def test_10_leaving_a_state_checks_the_gate_it_owns(tmp_path):

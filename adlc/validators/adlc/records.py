@@ -28,6 +28,16 @@ from .result import BLOCK, INFO, WARN, Result
 REPAIR_CAP = 3
 
 
+def _model_line(path: str, doc: dict, src: str | None) -> str:
+    """Name the model for the current state. Cursor cannot switch the chat on its own."""
+    from . import models
+    state = src or ""
+    if state in ("WAITING_FOR_USER", "S_ESCALATE") and doc.get("resume_state"):
+        state = doc["resume_state"]
+    model = models.model_for(state, doc.get("risk_tier") or "", root=models.module_root(path))
+    return f"model for this state: {model}. On Cursor, switch this chat to that model before the state starts."
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -359,6 +369,7 @@ APPROVAL_ACTIONS = frozenset({
     "create_tracker_item", "create_tracker_subtasks", "tracker_comment", "tracker_waiver", "subtasks_waiver",
     "onboarding_review", "migration_review", "tool_permission", "regression_fix", "gate_exception",
     "standing", "worktree_exception", "test_change", "coverage_decision", "foreign_commit",
+    "confirm_path",
 })
 
 
@@ -477,6 +488,33 @@ def session_reset(path: str, session_id: str) -> Result:
     doc = _load(path)
     ended = end_session(doc, session_id)
     return _save(path, doc, res, f"session {session_id}; {ended} later allow(s) ended")
+
+
+def skip_state(path: str, state: str, approver: str, reason: str) -> Result:
+    """At INTAKE, drop one optional state from this task's path. The person and the reason are recorded."""
+    res = Result("path-skip", inputs={"manifest": path, "state": state})
+    if os.environ.get("ADLC_SUBAGENT") == "1":
+        res.add("APR-003", BLOCK, "a skip is recorded only from a human terminal")
+        return res.finish()
+    if _is_agent(approver):
+        res.add("MAN-010", BLOCK, f"{approver!r} is an agent: a skip comes from a person")
+        return res.finish()
+    if not state or not approver or not reason:
+        res.add("REC-001", BLOCK, "a skip names the state, the person, and the reason")
+        return res.finish()
+    doc = _load(path)
+    if doc.get("current_state") != "INTAKE":
+        res.add("MAN-002", BLOCK, "a state can be skipped only while the task is at INTAKE")
+        return res.finish()
+    why = manifest.skip_refusal(doc, state)
+    if why:
+        res.add("MAN-002", BLOCK, why)
+        return res.finish()
+    rows = [row for row in doc.get("skipped_states") or [] if isinstance(row, dict) and row.get("state") != state]
+    rows.append({"state": state, "approver": approver, "reason": reason,
+                 "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+    doc["skipped_states"] = rows
+    return _save(path, doc, res, f"skipped {state}")
 
 
 def approval_add(path: str, action: str, approver: str, reason: str, scope: str, gate: str | None = None,
@@ -1090,6 +1128,8 @@ def status(path: str, closed: bool = False) -> Result:
         f"state {src}" + (f", resumes to {doc['resume_state']}" if doc.get("resume_state") else ""),
         f"repair attempts: SDET {sdet} used, {max(REPAIR_CAP - sdet, 0)} left; developer {dev} used, {max(REPAIR_CAP - dev, 0)} left",
         "legal moves: " + ("S_ESCALATE only (forced)" if forced else ", ".join(moves) or "none") + "; WAITING_FOR_USER any time",
+        "path: " + " -> ".join(ctx.path),
+        _model_line(path, doc, src),
         "open approvals: " + (", ".join(unused) or "none"),
         "open approval requests: " + (", ".join(
             f"{r.get('action')} {r.get('scope')}" for r in doc.get("approval_requests") or [] if r.get("status") == "open") or "none"),

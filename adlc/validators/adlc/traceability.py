@@ -44,7 +44,8 @@ def run(manifest_path: str) -> Result:
     res = Result("traceability", inputs={"manifest": manifest_path})
     doc = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     acs = doc.get("requirements", {}).get("acceptance_criteria", [])
-    task_type = doc.get("task_type") or "test-automation"
+    from .manifest import canonical_type
+    task_type = canonical_type(doc.get("task_type") or "test-automation")
     approved = doc.get("scope", {}).get("approved_paths", [])
     results = {k.lower(): v for k, v in doc.get("test_results", {}).items()}
     borrowed_for: dict[str, dict] = {}

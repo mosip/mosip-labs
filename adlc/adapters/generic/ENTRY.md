@@ -22,9 +22,9 @@ On every task:
    repository's `.adlc/development/local-context.md` (staging copy: `<module repo>/.adlc/development/`)
    and, for test work, `.adlc/qa/module-context.md`, `coverage/README.md`, `coverage/AGENTS.md`.
    Repository guidance wins where it is more specific.
-2. INTAKE: classify the request into one task type (`{{CORE}}/core/workflows/`: feature, bug-fix, refactor,
+2. INTAKE: classify the request into one task type (`{{CORE}}/core/workflows/`: feature, bug-fix, bug-fix-fast, refactor,
    dependency-upgrade, database-migration, incident, release, test-automation, module-onboarding,
-   documentation) and its risk tier. Create the task manifest
+   documentation, dev-tooling, service-consolidation, story-development, functional-issue-fix, security-issue-fix, performance-issue-fix, test-case-development, test-case-run) and its risk tier. Show the states that path will walk (`adlc status`) and leave INTAKE only after the person confirms (`confirm_path`). They may skip `KNOWLEDGE_UPDATE` with `adlc path skip` when that state owns no required gate. Create the task manifest
    (`{{CORE}}/templates/task-manifest.schema.json`) in the task workspace `<clone>/.adlc-work/tasks/<id>/` (excluded from git through .git/info/exclude; never committed).
    Before offering a choice: `python -m adlc status`. Prepare a move: `python -m adlc manifest <m> --next`. Write records with
    `review record`, `approval add`, `limitation add`, not by hand. Waivers need a follow-up (MAN-019).

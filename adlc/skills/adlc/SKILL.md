@@ -53,8 +53,8 @@ worktree: `adlc task worktree --id <id> --base <ref> --branch <name>`, then open
    repository's `.adlc/development/local-context.md` (staging copy: `<module repo>/.adlc/development/`)
    and, for test work, `.adlc/qa/module-context.md`, `coverage/README.md`, `coverage/AGENTS.md`.
    Repository guidance wins where it is more specific.
-2. INTAKE: classify the request into one task type (`${CLAUDE_PLUGIN_ROOT}/core/workflows/`: feature, bug-fix, refactor,
-   dependency-upgrade, database-migration, incident, release, test-automation) and its risk tier. Create the task manifest
+2. INTAKE: classify the request into one task type (`${CLAUDE_PLUGIN_ROOT}/core/workflows/`: feature, bug-fix, bug-fix-fast, refactor,
+   dependency-upgrade, database-migration, incident, release, test-automation, module-onboarding, documentation, dev-tooling, service-consolidation, story-development, functional-issue-fix, security-issue-fix, performance-issue-fix, test-case-development, test-case-run) and its risk tier. `story-development` walks `feature`. `functional-issue-fix`, `security-issue-fix`, and `performance-issue-fix` walk `bug-fix`. `test-case-development` walks `test-automation`. A markdown-only change is `documentation`. `test-case-run` runs the existing suites and stops at the report. A `security-issue-fix` is at least L3. Show the states that path will walk (`adlc status`) and leave INTAKE only after the person confirms (`confirm_path`). They may skip `KNOWLEDGE_UPDATE` with `adlc path skip` when that state owns no required gate; show the path again after a skip. Create the task manifest
    (`${CLAUDE_PLUGIN_ROOT}/templates/task-manifest.schema.json`) in the task workspace `<clone>/.adlc-work/tasks/<id>/`, never in a repository.
    **Tracker ticket before design or code** (INPUT_VALIDATION, every task; MAN-017): link the user-confirmed GitHub
    issue / Jira item, or draft one and create it in the system the user picks only on approval `create_tracker_item`,

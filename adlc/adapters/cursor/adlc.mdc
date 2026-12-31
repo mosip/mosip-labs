@@ -1,5 +1,5 @@
 ---
-description: ADLC Framework. One gated MOSIP workflow from requirement to release readiness (features, bug fixes, refactors, upgrades, migrations, incidents, releases, test automation). Apply when planning, coding, testing, reviewing or releasing.
+description: ADLC Framework. One gated workflow from requirement to release readiness (features, bug fixes, docs, test runs, refactors, upgrades, migrations, incidents, releases, test automation). Apply when planning, coding, testing, reviewing or releasing.
 alwaysApply: true
 ---
 
@@ -38,8 +38,7 @@ model for the current state. Switch this chat to that model before the state. Fr
    repository's `.adlc/development/local-context.md` (staging copy: `<module repo>/.adlc/development/`)
    and, for test work, `.adlc/qa/module-context.md`, `coverage/README.md`, `coverage/AGENTS.md`.
    Repository guidance wins where it is more specific.
-2. INTAKE: classify the request into one task type (`{{CORE}}/core/workflows/`: feature, bug-fix, refactor,
-   dependency-upgrade, database-migration, incident, release, test-automation) and its risk tier. Create the task manifest
+2. INTAKE: classify the request into one task type (`{{CORE}}/core/workflows/`: feature, bug-fix, bug-fix-fast, refactor, dependency-upgrade, database-migration, incident, release, test-automation, module-onboarding, documentation, dev-tooling, service-consolidation, story-development, functional-issue-fix, security-issue-fix, performance-issue-fix, test-case-development, test-case-run) and its risk tier. Use `documentation` for a markdown-only change, `test-case-run` to run existing suites, and `security-issue-fix` at least L3 for a security fix. Show the states that path will walk (`adlc status`) and leave INTAKE only after the person confirms (`confirm_path`). They may skip `KNOWLEDGE_UPDATE` with `adlc path skip` when that state owns no required gate; show the path again after a skip. Create the task manifest
    (`{{CORE}}/templates/task-manifest.schema.json`) in the task workspace `<clone>/.adlc-work/tasks/<id>/` (excluded from git through .git/info/exclude; never committed).
    Before offering a choice: `python -m adlc status`. Prepare a move: `python -m adlc manifest <m> --next`. Write records with
    `review record`, `approval add`, `limitation add`, not by hand. Waivers need a follow-up (MAN-019).

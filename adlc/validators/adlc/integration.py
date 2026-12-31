@@ -86,7 +86,8 @@ def disposition(manifest_path: str) -> Result:
 def _disposition(doc: dict, res: Result) -> Result:
     if not _schema(doc, res):
         return res.finish()
-    if (doc.get("task_type") or "test-automation") != FEATURE:
+    from .manifest import canonical_type
+    if canonical_type(doc.get("task_type") or "test-automation") != FEATURE:
         return res.finish()
     rows = doc.get("integration_dispositions")
     if not isinstance(rows, list):
@@ -199,7 +200,8 @@ def dependencies(manifest_path: str) -> Result:
 def _dependencies(doc: dict, res: Result) -> Result:
     if not _schema(doc, res):
         return res.finish()
-    if (doc.get("task_type") or "test-automation") != FEATURE:
+    from .manifest import canonical_type
+    if canonical_type(doc.get("task_type") or "test-automation") != FEATURE:
         return res.finish()
     rows = doc.get("hard_dependencies")
     if not isinstance(rows, list) or not rows:

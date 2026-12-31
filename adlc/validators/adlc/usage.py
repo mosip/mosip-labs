@@ -159,7 +159,9 @@ def discover(manifest_path: str, started_at: str) -> list[str]:
 def _tier(raw: dict, doc: dict) -> dict:
     """Task type, then risk tier, then the manifest's own budget. Higher layers replace named caps."""
     merged = dict(raw)
-    for table, key in (("by_task_type", doc.get("task_type") or ""), ("by_risk", doc.get("risk_tier") or "")):
+    from .manifest import canonical_type
+    kind = canonical_type(doc.get("task_type")) if doc.get("task_type") else ""
+    for table, key in (("by_task_type", kind), ("by_risk", doc.get("risk_tier") or "")):
         extra = (raw.get(table) or {}).get(key) or {}
         if isinstance(extra, dict):
             merged.update(extra)

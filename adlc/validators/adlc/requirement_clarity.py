@@ -55,7 +55,8 @@ def run(manifest_path: str) -> Result:
         doc = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         return Result.not_run("requirement-clarity", str(e))
-    task_type = doc.get("task_type") or "test-automation"
+    from .manifest import canonical_type
+    task_type = canonical_type(doc.get("task_type") or "test-automation")
     from .systest import BEHAVIOUR_PRESERVING
     if task_type in BEHAVIOUR_PRESERVING:
         return _refactor_behaviour(doc, res)
