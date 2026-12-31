@@ -9,6 +9,48 @@ because Claude Code updates an installed plugin only when that version changes. 
   changed for them.
 - **MAJOR**: a change that can break a task in progress (state machine, manifest schema). Finish or restart open tasks.
 
+## 2.4.0
+
+MINOR. A security fix below L3 is refused. A test-case run can triage a failing suite. Status names the model for the current state.
+
+- `security-issue-fix` with `risk_tier` below L3 fails the manifest check. The tier can be raised, never lowered.
+- `test-case-run` walks failure triage after the suites. A passing run still goes to the report. Leaving triage for the report needs a classification. The path still does not edit code or open a pull request.
+- `adlc status` names the model for the current state. On Cursor, switch the chat at that boundary.
+- Intake on the skill, the Cursor rule, the generic adapter, and the principles names every task type, including `documentation`, `test-case-run`, and the alias names.
+- The README state counts for `bug-fix` and `test-automation` include failure triage: 24 and 23.
+
+## 2.3.0
+
+MINOR. At intake the person can skip an optional state. The other states on the path stay.
+
+- `adlc path skip --state KNOWLEDGE_UPDATE` records the person and the reason, and only while the task is at `INTAKE`.
+- A skip is refused when the state is not optional, or when the template requires a gate that state owns. Module onboarding keeps `KNOWLEDGE_UPDATE` because `onboarding_baseline` is required there.
+- `adlc status` prints the path after the skip. Leaving `INTAKE` still needs `confirm_path`.
+
+## 2.2.0
+
+MINOR. A task shows the states it will walk and waits for confirmation before it leaves intake.
+
+- At `INTAKE`, `adlc status` prints the path for the classified task type.
+- Leaving `INTAKE` needs approval `confirm_path`. A task already past `INTAKE` continues.
+
+## 2.1.0
+
+MINOR. The names people use for ordinary work are task types. An alias walks the template that already covers that work.
+
+- `story-development` walks `feature`. `functional-issue-fix`, `security-issue-fix`, and `performance-issue-fix` walk `bug-fix`. `test-case-development` walks `test-automation`. The manifest keeps the name that was chosen.
+- `test-case-run` is its own path: bootstrap, intake, the ticket or a waiver, the system-test run, and the report. It does not edit code and it does not open a pull request.
+- A `security-issue-fix` raises the risk tier to at least L3.
+
+## 2.0.0
+
+MAJOR. A documentation task no longer walks impact analysis, tracker subtasks, deterministic validation, or knowledge update. Finish or restart a documentation task that is already past `INPUT_VALIDATION`.
+
+- The `documentation` path is 12 states: bootstrap, intake, the ticket or a waiver, the file list, the branch, the edit, one review, the quality gate, commit and PR, closeout, and the report.
+- `required_gates` are secrets, change scope, and the token budget. `deterministic_validation` is not applicable: a docs diff has no code for that gate to measure.
+- `adlc tools --task-type documentation` does not probe Java, Maven, the coverage compile, test credentials, or the branch test environment.
+- A request that touches only markdown files is classified as `documentation`.
+
 ## 1.6.2
 
 PATCH. The MOSIP tools check accepts Java 21 or Java 25.

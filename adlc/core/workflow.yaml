@@ -113,6 +113,8 @@ transition_guards:
     - {path: pr.ci_status, eq: FAIL}
   FAILURE_TRIAGE->PR_CLOSEOUT:                      # infra/flaky CI: re-run the check, not a repair attempt
     - {path: repair.classification, in: [ENVIRONMENT, TEST_DATA]}
+  FAILURE_TRIAGE->FINAL_REPORT:                     # a path with no pull request records the classified result
+    - {path: repair.classification, ne: ""}
   FINAL_REPORT->DONE:
     - {path: final_report_ref, ne: ""}
     - any_of:                                     # closure comment on the tracker ticket: posted on approval, or declined
@@ -141,6 +143,9 @@ subtask_kinds: [testcase, implementation, testing, review, pr]
 
 # Leaving PR_CLOSEOUT forward (whatever the template's next state is) needs every valid comment dealt with.
 exit_guards:
+  INTAKE:
+    forward:
+      - {approval: confirm_path}                 # show the states this task will walk, then wait for the person
   PR_CLOSEOUT:
     forward:
       - {path: pr.valid_comments_open, eq: 0}
@@ -171,7 +176,7 @@ forced_escalation:
 failure_classes: [AUTOMATION, CODE_UNDER_CHANGE, APPLICATION, TEST_DATA, ENVIRONMENT, SPECIFICATION, UNKNOWN, SECURITY]
 gate_statuses: [PASS, FAIL, BLOCKED, NOT_RUN, NOT_APPLICABLE]
 task_outcomes: [SUCCESS, PARTIAL, BLOCKED, ESCALATED, FAILED]
-task_types: [feature, bug-fix, refactor, dependency-upgrade, database-migration, incident, release, test-automation, module-onboarding, documentation]
+task_types: [feature, bug-fix, bug-fix-fast, refactor, dependency-upgrade, database-migration, incident, release, test-automation, module-onboarding, documentation, dev-tooling, service-consolidation, story-development, functional-issue-fix, security-issue-fix, performance-issue-fix, test-case-development, test-case-run]
 
 # Linked changes across repositories (module + apitest-commons, service + kernel lib, ...), enforced by
 # `adlc manifest` MAN-006..009:

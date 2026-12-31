@@ -268,7 +268,8 @@ def run(repo: str, base: str, manifest_path: str, approvals_file: str | None = N
     if res.findings:
         return res.finish()
 
-    task_type = doc.get("task_type") or "test-automation"
+    from .manifest import canonical_type
+    task_type = canonical_type(doc.get("task_type") or "test-automation")
     renames = rename_sources(root, base)
     for path, kind in sorted(changed.items()):
         if kind == "D" or is_test_path(path):

@@ -17,14 +17,14 @@ commit/push, so a chat cannot pass for a done SDLC. [Why ADLC Framework on Curso
 
 | | |
 |---|---|
-| Version | `1.6.2` (see `VERSION`) |
+| Version | `2.4.0` (see `VERSION`) |
 | Design | `../AI_Engineering_Agent_Full_SDLC_Implementation_Blueprint_v2.1.html` (authoritative) and `../AI_Engineering_Agent_Full_SDLC_Updated_Plan_v1.3.html` |
 | Lineage | Copied from the SDET Architect Assistant 0.2.0. Its proven workflow is the `test-automation` task type and the `agents/qa/` specialty |
-| Pilots | **PILOT-001** (test automation): [mosip/pre-registration#1088](https://github.com/mosip/pre-registration/pull/1088) · **PILOT-002** (bug fix MOSIP-38854): [mosip/pre-registration#1089](https://github.com/mosip/pre-registration/pull/1089) |
+| Pilots | PILOT-001 (test automation) and PILOT-002 (bug fix). See [Pilots and lessons](#18-pilots-and-lessons) |
 | Health | 419 validator acceptance tests under `validators/tests`; evaluation scenarios EV-01..70 (`python -m adlc evals --pack frozen`) |
 
 
-What changed in this release is [1.6.2](CHANGELOG.md) (the MOSIP tools check accepts Java 21 or Java 25). The 1.6.1 notes are in [CHANGELOG.md](CHANGELOG.md). Older releases are there too.
+What changed in this release is [2.4.0](#240-security-tier-test-run-triage-and-the-state-model). Older releases are in [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -240,17 +240,17 @@ fails to run (e.g. PyYAML missing), shell and write actions ask the user instead
 1. **Get ADLC Framework** (one time): copy or clone this folder, then run the setup script from inside `adlc/`:
 
    ```bat
-   scripts\setup.bat cursor D:\work\mosip
+   scripts\setup.bat cursor D:\work\modules
    ```
 
    ```bash
    chmod +x scripts/setup.sh
-   ./scripts/setup.sh claude ~/work/mosip
+   ./scripts/setup.sh claude ~/work/modules
    ```
 
    That installs Python deps, runs the validator tests, prints missing tools (Git, JDK 21 or 25, Maven, `gh`, …) with
    numbered enable steps from `core/tools.yaml` plus the active pack (default MOSIP: JDK 21 or 25, Maven, …), and writes
-   the Cursor or Claude adapter into the folder where you keep MOSIP module clones. Use `generic` instead of
+   the Cursor or Claude adapter into the folder where you keep the module clones. Use `generic` instead of
    `cursor`/`claude` for git hooks only.
    `scripts\setup.bat` with no arguments does the Python + tests + tool check and stops (adapter later).
 2. **Have the module cloned with two remotes:** `origin` = your fork, `upstream` = the official repo
@@ -262,10 +262,10 @@ fails to run (e.g. PyYAML missing), shell and write actions ask the user instead
    Watch `.adlc-work/tasks/<id>/` (in the module clone) for the manifest, evidence, `usage.md` and the final report.
 
 **Request templates**
-- New change: `Feature for inji-verify: <story key> <what the user should be able to do>. Acceptance: <...>.`
+- New change: `Feature for <module>: <story key> <what the user should be able to do>. Acceptance: <...>.`
 - Bug: `Fix <story key> in <module>: <symptom, how to reproduce>.`
-- **Add to an existing PR:** `Feature for inji-verify: <story key> <description>. Push it to the existing PR
-  inji/inji-verify#2460 (do not open a new PR).` - the agent then works on that PR's branch (orchestrator step 4b).
+- **Add to an existing PR:** `Feature for <module>: <story key> <description>. Push it to the existing PR
+  <org>/<repo>#<n> (do not open a new PR).` - the agent then works on that PR's branch (orchestrator step 4b).
 
 ## <span style="background:#e0f7fa;color:#006064;border-left:8px solid #006064;padding:3px 12px;border-radius:6px">Contents</span>
 - [Why ADLC Framework on Cursor or Claude](#why-adlc-framework-on-cursor-or-claude)
@@ -274,6 +274,11 @@ fails to run (e.g. PyYAML missing), shell and write actions ask the user instead
 - [1.4.0: which ADLC checked a gate](#140-which-adlc-checked-a-gate)
 - [1.4.1: independent gate checks run together](#141-independent-gate-checks-run-together)
 - [1.6.0: a slow path blocks review](#160-a-slow-path-blocks-review)
+- [2.4.0: security tier, test-run triage, and the state model](#240-security-tier-test-run-triage-and-the-state-model)
+- [2.3.0: intake can skip an optional state](#230-intake-can-skip-an-optional-state)
+- [2.2.0: intake shows the path and waits](#220-intake-shows-the-path-and-waits)
+- [2.1.0: the names people use are task types](#210-the-names-people-use-are-task-types)
+- [2.0.0: a README change skips the build states](#200-a-readme-change-skips-the-build-states)
 1. [What it is (and is not)](#1-what-it-is-and-is-not)
 2. [Architecture](#2-architecture)
 3. [The workflow](#3-the-workflow)
@@ -340,14 +345,14 @@ flowchart LR
 | **Another AI tool** | **Yes, if it loads the entry** | Install `--platform generic` (or paste `.adlc/ENTRY.md`). Describe the work the same way. | Git `pre-commit` / `commit-msg` / `pre-push` call `adlc guard`. They cannot see `--no-verify` (git skips hooks); never use it. Prefer Cursor or Claude hooks as well when the tool has them. |
 | **Terminal** | **No** | One-time setup and on-demand checks: `pip install`, `pytest`, `python -m adlc tools`, `cold-start`, `task list/status/resume/new/start`, `manifest`, `guard`, `run` / `evidence`, `queue`, and the optional `ui`. You can also `git commit` yourself. | Validators and git hooks still run. `adlc start` / `task start` is a conductor over `tasks/*/task-manifest.json`; it does not walk the crew. `adlc ui` is a screen on the same folder. |
 
-**Typical path for a MOSIP story**
+**Typical path for a story**
 
 
-1. **Terminal (once per machine / workspace):** from `adlc/`, run `scripts\setup.bat cursor D:\work\mosip`
-   or `./scripts/setup.sh claude ~/work/mosip` (Python deps, validator tests, `adlc tools`, adapter).
+1. **Terminal (once per machine / workspace):** from `adlc/`, run `scripts\setup.bat cursor D:\work\modules`
+   or `./scripts/setup.sh claude ~/work/modules` (Python deps, validator tests, `adlc tools`, adapter).
    Then `python -m adlc cold-start` must PASS. The script does not start the crew.
 2. **Set the model for each stage** if you do not want the strongest model on every state. See [Set the model for each stage](#set-the-model-for-each-stage). Leave it unset and every state uses `opus`.
-3. **Cursor or Claude Code:** `Fix MOSIP-38854 in pre-registration: <symptom>.` (or a feature / test-automation template).
+3. **Cursor or Claude Code:** `Fix <ticket> in <module>: <symptom>.` (or a feature / test-automation template).
 4. **You:** answer ambiguities; name the upstream base branch; approve design, commit, push and PR when asked.
 5. **Rails:** if the model skips `adlc manifest`, the hook or git hook still refuses the commit or push.
 
@@ -462,12 +467,12 @@ One Jira is one task and one pull request. The queue does not walk the crew, doe
 
 ```bash
 adlc queue add --repo <clone> --base upstream/develop \
-    --jira MOSIP-10 --jira https://mosip.atlassian.net/browse/MOSIP-11
+    --jira PROJ-10 --jira https://tracker.example/browse/PROJ-11
 adlc queue status
 adlc queue pr --url https://github.com/<org>/<repo>/pull/<n>
 adlc queue next
-adlc queue park --id MOSIP-10 --reason "waiting on a reproduction"
-adlc queue resume --id MOSIP-10
+adlc queue park --id PROJ-10 --reason "waiting on a reproduction"
+adlc queue resume --id PROJ-10
 ```
 
 | Command | What it does |
@@ -485,7 +490,7 @@ A bug whose outcome is blocked, whose state is `WAITING_FOR_USER` or `S_ESCALATE
 Each bug still needs its own branch, after the person approves the base branch:
 
 ```bash
-adlc task worktree --id MOSIP-11 --base upstream/develop --branch bug/MOSIP-11
+adlc task worktree --id PROJ-11 --base upstream/develop --branch bug/PROJ-11
 ```
 
 Then open that worktree in Cursor or Claude and play the bug the same way as a single bug-fix. When `gh pr create` has printed a URL, record it with `queue pr`. That stores the URL and then runs the same check as `queue next`: when this bug is not blocked, the following bug becomes current. A blocked bug is parked instead, and the next one stays open.
@@ -592,6 +597,36 @@ A repository, jdbc, or entity-manager call added inside a `for`, `while`, or `fo
 When an acceptance criterion is an nfr and states a time or latency limit, it needs the file that implements it and a test whose recorded result is PASS (TRC-011). The same limit written as an ordinary criterion fails acceptance review (REQ-008). A story that says nothing about speed does not grow this check. An nfr that is not a speed limit, such as audit retention, still only warns when it has no code link.
 
 Onboarding warns until `.adlc/module.yaml` names a person for commit, push, the pull request, and design (ONB-008). Every state starts on `opus`. Set another model per state before the run with `adlc models set` ([Set the model for each stage](#set-the-model-for-each-stage)). On Cursor, one chat lasts until the fresh-context review, and `adlc usage` stops the task when the wall-clock budget is passed. A non-production deploy needs `packets/rollback.md` with a `previous:` image or version (RLB-001). Leaving post-deployment needs a passing smoke record, `evidence/post-deploy.json` (PDT-001). Production deploy stays refused. A system test on a laptop or a branch namespace needs the health URL that branch serves (BEV-006).
+
+---
+
+## <span style="background:#e8f5e9;color:#1b5e20;border-left:8px solid #1b5e20;padding:3px 12px;border-radius:6px">2.4.0: security tier, test-run triage, and the state model</span>
+
+A `security-issue-fix` below L3 is refused. A `test-case-run` is 7 states: a failing suite can go to failure triage, then the report. A passing run still goes from the suites to the report. `adlc status` names the model for the current state. On Cursor, switch the chat at that boundary. Intake names every task type, including `documentation`, `test-case-run`, and the alias names. The `bug-fix` path is 24 states and `test-automation` is 23, counting failure triage.
+
+---
+
+## <span style="background:#e8f5e9;color:#1b5e20;border-left:8px solid #1b5e20;padding:3px 12px;border-radius:6px">2.3.0: intake can skip an optional state</span>
+
+After the path is shown, you can skip `KNOWLEDGE_UPDATE` when this task type does not require a gate that state owns. Record the skip with `adlc path skip --state KNOWLEDGE_UPDATE --approver <person> --reason <why>` while the task is at `INTAKE`, then confirm the path. A shorter task type is still the way to take a different path. Reviews, tests, the ticket, and the pull request states stay on the path.
+
+---
+
+## <span style="background:#e8f5e9;color:#1b5e20;border-left:8px solid #1b5e20;padding:3px 12px;border-radius:6px">2.2.0: intake shows the path and waits</span>
+
+After the request is classified, ADLC shows the task type and every state that path will walk. The task stays at `INTAKE` until you confirm. That confirmation is approval `confirm_path`. A task already past `INTAKE` continues.
+
+---
+
+## <span style="background:#e8f5e9;color:#1b5e20;border-left:8px solid #1b5e20;padding:3px 12px;border-radius:6px">2.1.0: the names people use are task types</span>
+
+`adlc task new --type` accepts `story-development`, `functional-issue-fix`, `security-issue-fix`, `performance-issue-fix`, `test-case-development`, and `test-case-run`. The first five walk an existing template and keep the name on the manifest. `test-case-run` runs the module suites and writes the report. A failure can go to triage. It does not edit code and it does not open a pull request. A security fix raises the risk tier to at least L3.
+
+---
+
+## <span style="background:#e8f5e9;color:#1b5e20;border-left:8px solid #1b5e20;padding:3px 12px;border-radius:6px">2.0.0: a README change skips the build states</span>
+
+A documentation task is 12 states. After the ticket or a waiver, it plans the markdown files, cuts the branch, writes the files, runs one review, and opens the PR. It does not run impact analysis, tracker subtasks, deterministic validation, or knowledge update. `adlc tools` for this task type does not check Java, Maven, or the coverage compile. A request that touches only markdown files is classified as `documentation`. A documentation task already past `INPUT_VALIDATION` on 1.6.2 needs to finish or restart.
 
 ---
 
@@ -714,6 +749,8 @@ sequenceDiagram
     H->>O: request (story, bug, upgrade ...)
     O->>V: tools (S0) - missing tool means stop with enable steps
     O->>O: INTAKE: task_type + risk tier, create manifest
+    O->>H: show the states this path will walk
+    H-->>O: approval confirm_path
     end
     rect rgb(232, 245, 233)
     O->>S: requirements, AC review, impact, design
@@ -853,7 +890,7 @@ flowchart LR
 
     R["Request"] --> SP{"adlc split"}
     SP --> FULL["Full path<br/>feature · bug-fix · refactor<br/>dependency-upgrade · database-migration<br/>test-automation · release"]
-    SP --> SHORT["Short path<br/>bug-fix-fast · dev-tooling<br/>documentation · incident<br/>module-onboarding"]
+    SP --> SHORT["Short path<br/>bug-fix-fast · dev-tooling<br/>documentation · incident<br/>module-onboarding · test-case-run"]
     SP --> MERGE["service-consolidation<br/>one decision per clash"]
     class R c0
     class SP c1
@@ -869,18 +906,50 @@ flowchart LR
 | Type | Tier | States | What is special | Required gates |
 |---|---|---:|---|---|
 | `feature` | L2 | 26 | AC review; design + approval `design`; tests from ACs before code; release readiness | design, testcase, build, unit, diff coverage, component, deterministic, coding standards, robustness, test integrity, traceability, system tests, full regression, secrets, dependency security, change scope |
-| `bug-fix` | L2 | 23 | a test that **fails on the base** first (`reproduction`); minimal fix | reproduction, build, unit, diff coverage, component, deterministic, coding standards, test integrity, traceability, full regression, secrets, change scope |
+| `bug-fix` | L2 | 24 | a test that **fails on the base** first (`reproduction`); minimal fix | reproduction, build, unit, diff coverage, component, deterministic, coding standards, test integrity, traceability, full regression, secrets, change scope |
 | `refactor` | L2 | 21 | strict test integrity: no test may change | design, build, unit, diff coverage, component, deterministic, coding standards, test integrity, full regression, secrets, change scope |
 | `dependency-upgrade` | L2 | 21 | analysis of the **resolved** version; dependency security | design, build, unit, deterministic, test integrity, dependency security, full regression, secrets, change scope |
 | `database-migration` | L3 | 26 | paired upgrade/rollback; approval `migration_review`; disposable-DB staged validation | design, testcase, migration pairing, build, unit, diff coverage, component, deterministic, test integrity, system tests, full regression, secrets, change scope, release readiness |
 | `incident` | L0 | 7 | read-only: telemetry, timeline, hypotheses, postmortem; a fix becomes a new bug-fix task | secrets |
 | `release` | L3 | 10 | readiness, rollback plan, non-production deploy only, post-deployment checks | release readiness, post deployment |
-| `test-automation` | L2 | 22 | the PILOT-001 SDET path (matrix rows + TestRig YAML) | testcase, deterministic, test integrity, traceability, system tests, full regression, secrets, change scope |
+| `test-automation` | L2 | 23 | the PILOT-001 SDET path (matrix rows + TestRig YAML) | testcase, deterministic, test integrity, traceability, system tests, full regression, secrets, change scope |
 | `module-onboarding` | L1 | 7 | Phase 0 for a new module: read-only discovery, evidence-labelled drafts, validator baseline, owner approval `onboarding_review` | onboarding discovery, onboarding baseline, secrets |
-| `documentation` | L2 | 16 | docs-only change in a module repo (e.g. publishing reviewed `.adlc/development/`/`.adlc/qa/`); one independent review; `full_regression` not applicable (template `not_applicable_gates`) | deterministic, secrets, change scope |
+| `documentation` | L2 | 12 | docs-only change (`README.md`, `docs/**`, `.adlc/**`); one independent review; no impact analysis, subtasks, build, or knowledge update; `full_regression` and `deterministic_validation` not applicable | secrets, change scope |
 | `dev-tooling` | L1 | 13 | scripts, compose and docs; smoke checks, not the feature acceptance loop | secrets, change scope, token budget |
 | `bug-fix-fast` | L1 | 12 | confirmed root cause: failing test, fix, one review. A wider fix uses `bug-fix` | reproduction, unit, secrets, change scope, token budget |
 | `service-consolidation` | L3 | 21 | two services into one deployable with no behaviour change: everything `refactor` proves, plus a decision for each clash (Helm, beans, properties, schedulers, URLs, rollback, local run) when leaving DESIGN, `compatibility` / `config-merge` / `beans` evidence, and a local run with mocks when `local_run` asks for one | design, build, unit, diff coverage, component, deterministic, coding standards, test integrity, full regression, system tests, secrets, change scope |
+| `story-development` | L2 | 26 | walks `feature` | same as `feature` |
+| `functional-issue-fix` | L2 | 24 | walks `bug-fix` | same as `bug-fix` |
+| `security-issue-fix` | L3 | 24 | walks `bug-fix`; a tier below L3 is refused | same as `bug-fix` |
+| `performance-issue-fix` | L2 | 24 | walks `bug-fix` | same as `bug-fix` |
+| `test-case-development` | L2 | 23 | walks `test-automation` | same as `test-automation` |
+| `test-case-run` | L1 | 7 | run the existing suites and write the report; a failure can go to triage; no code edit and no pull request | system tests, branch environment, token budget |
+
+What each type does, and the states it walks:
+
+| Work | Task type | States | Path |
+|---|---|---:|---|
+| Feature development | `feature` | 26 | S0, intake, ticket, requirements, acceptance review, impact, design, test design, test review, plan, subtasks, branch, implementation, deterministic checks, unit tests, implementation review, fresh-context review, system tests, failure triage, quality gate, commit and PR, closeout, release readiness, knowledge update, report, done |
+| Story development | `story-development` | 26 | Same path as `feature` |
+| Bug fix | `bug-fix` | 24 | S0, intake, ticket, requirements, acceptance review, impact, test design, test review, plan, subtasks, branch, implementation, deterministic checks, unit tests, implementation review, fresh-context review, system tests, failure triage, quality gate, commit and PR, closeout, knowledge update, report, done |
+| Functional issue fix | `functional-issue-fix` | 24 | Same path as `bug-fix` |
+| Security issue fix | `security-issue-fix` | 24 | Same path as `bug-fix`. A risk tier below L3 is refused |
+| Performance issue fix | `performance-issue-fix` | 24 | Same path as `bug-fix` |
+| Confirmed small bug fix | `bug-fix-fast` | 12 | S0, intake, ticket, plan, branch, implementation, implementation review, quality gate, commit and PR, closeout, report, done |
+| Doc changes | `documentation` | 12 | S0, intake, ticket, plan, branch, implementation, implementation review, quality gate, commit and PR, closeout, report, done |
+| Test case automation | `test-automation` | 23 | S0, intake, ticket, requirements, acceptance review, impact, test design, test review, plan, subtasks, branch, implementation, deterministic checks, implementation review, fresh-context review, system tests, failure triage, quality gate, commit and PR, closeout, knowledge update, report, done |
+| Test case development | `test-case-development` | 23 | Same path as `test-automation` |
+| Test case run | `test-case-run` | 7 | S0, intake, ticket, system tests, failure triage, report, done. Runs the existing suites and writes the report. A failure can go to triage |
+| Refactor | `refactor` | 21 | S0, intake, ticket, impact, design, plan, subtasks, branch, implementation, deterministic checks, unit tests, implementation review, fresh-context review, system tests, failure triage, quality gate, commit and PR, closeout, knowledge update, report, done |
+| Dependency upgrade | `dependency-upgrade` | 21 | Same path as `refactor` |
+| Database migration | `database-migration` | 26 | Same path as `feature` |
+| Incident | `incident` | 7 | S0, intake, ticket, impact, knowledge update, report, done. Read-only. A fix becomes a new `bug-fix` task |
+| Release | `release` | 10 | S0, intake, ticket, impact, release readiness, authorized deployment, post-deployment validation, knowledge update, report, done |
+| Module onboarding | `module-onboarding` | 7 | S0, intake, ticket, impact, knowledge update, report, done. Discovery and drafts only. Publishing `.adlc/` is a separate `documentation` task |
+| Dev tooling | `dev-tooling` | 13 | S0, intake, ticket, plan, branch, implementation, deterministic checks, implementation review, quality gate, commit and PR, closeout, report, done |
+| Service consolidation | `service-consolidation` | 21 | Same path as `refactor` |
+
+`FAILURE_TRIAGE` is on the code and test paths. It runs when a test or CI check fails. A passing run moves on from system tests to the quality gate.
 
 A request that mixes types takes the stricter template or is split (`adlc split` flags a refactor plus a dependency upgrade). The risk tier comes from the template
 and can only be raised (MAN-013).
@@ -1120,7 +1189,7 @@ flowchart TB
 | Coding standards | developer | `coding_standards`, `adlc coding-standards` | repo's own lint/format checkers with a fresh `adlc run` record; no debug leftovers in the production diff; **before** review |
 | Robustness | developer | `robustness`, `adlc robustness` | no empty/swallowed catch, no raw `throws Exception`, no sleep on the hot path; reuse the module handler; every api AC has a passing error-path test; **before** review |
 | Requirement fit | developer | `requirement_fit`, `adlc requirement-fit` | AC status/error/route/quoted value appears in the diff **and** a changed test; `code_refs` were touched; **before** review |
-| Branch env | SDET | `branch_environment`, `adlc branch-env` | system tests against an env that runs **this** branch (`local-stack` or `branch-deployed-env`); `api-internal.released` is BEV-004 unless a human records a `branch_environment` exception. A change only to the test rig (`api-test/`, `apitest-commons/`, UI/DSL rigs) uses `local-test-rig`: the branch build is the local test jar, so a released env is right (BEV-005 refuses it when production code changed) |
+| Branch env | SDET | `branch_environment`, `adlc branch-env` | system tests against an env that runs **this** branch (`local-stack` or `branch-deployed-env`); a released-only host is BEV-004 unless a human records a `branch_environment` exception. A change only to the module's test suite uses `local-test-rig`: the branch build is the local test jar, so a released env is right (BEV-005 refuses it when production code changed) |
 | Defect reports | SDET | `defect_reports`, `adlc defect-reports` | APPLICATION/SECURITY defects carry a secret-scanned `report_path` |
 
 **Scope rule:** run targeted tests while iterating. Before committing, run the full suite on base and branch. If only new tests
@@ -1436,11 +1505,10 @@ state goes over its cap.
 4. Sign every commit (`git commit -s`, DCO) with no `Co-authored-by:` trailer (the commit names only its human author;
    the hook refuses it, GRD-010, and the `dco` gate checks every commit, DCO-003), and put the tracker key in the subject (Jira `PROJ-1` or GitHub `#N`;
    `adlc branch --manifest <m>` reads `tracker.key` + `requirements.story_keys`, BR-002).
-   The PR title starts with the key: `<KEY>: <summary>` (e.g. `MOSIP-38854: Handle missing identity name fields in
-   NotificationService`); the hook refuses `gh pr create` / `gh pr edit --title` otherwise (GRD-009).
+   The PR title starts with the key: `<KEY>: <summary>` (e.g. `PROJ-123: Handle a missing name field`); the hook refuses `gh pr create` / `gh pr edit --title` otherwise (GRD-009).
 5. Push to `origin` (the fork) and open the PR against the same upstream branch.
 
-**Linked changes:** when a module needs a change in a dependency (e.g. apitest-commons), each repo gets:
+**Linked changes:** when a module needs a change in a dependency repository, each repo gets:
 - its own base-branch approval, worktree, branch and gates (`branch_scope:<repo>`, `dco:<repo>`);
 - its own PR. The dependency PR comes first, the primary PR links it, and `version_link` states how the change is consumed (MAN-006..009).
 
@@ -1523,7 +1591,7 @@ sequenceDiagram
     end
 ```
 
-- **Approvals** (`core/permissions.yaml`): every outward or irreversible action needs one. That covers base branch, design, scope change, commit, push and PR, bug filing, tracker comments, migration review, deploy, escalation, and `worktree_exception` (work in the existing checkout). Each records the approver, reason, scope and timestamp, and is **consumed** by the transition that uses it. `adlc tracker preview` prints the parent and sub-tasks before a tracker write; `gh issue create` and `gh issue comment` are refused until that approval exists (GRD-017).
+- **Approvals** (`core/permissions.yaml`): every outward or irreversible action needs one. That covers confirming the path at intake, base branch, design, scope change, commit, push and PR, bug filing, tracker comments, migration review, deploy, escalation, and `worktree_exception` (work in the existing checkout). Each records the approver, reason, scope and timestamp, and is **consumed** by the transition that uses it. `adlc tracker preview` prints the parent and sub-tasks before a tracker write; `gh issue create` and `gh issue comment` are refused until that approval exists (GRD-017).
 - **What the user named** (APR-002): `--targets` may list only finding ids that are already open. A finding that appears later needs a new approval.
 - **Human confirmation** (APR-003, REC-005): `adlc approval add` refuses to run when `ADLC_SUBAGENT=1`. The person runs it from their own terminal. An implementation or fresh-context review from a subagent uses `ADLC_REVIEWER`, the subagent's own context id.
 - **No self-approval** (MAN-010): an approval whose approver is an agent, or `approver_type: agent`, is rejected.
@@ -1739,12 +1807,10 @@ python -m adlc run --repo <worktree> --cwd <worktree>/api-test --out .adlc-work/
 python -m adlc creds merge --from <values file> --into <worktree>/api-test/src/main/resources/config/<module>.properties
 python -m adlc creds restore --into <worktree>/api-test/src/main/resources/config/<module>.properties
 
-# DSL TestRig: a server the run needs, up before the run and down after it (knowledge/frameworks/dsl-testrig.md)
-python -m adlc service start --name packetcreator --cwd .adlc-work/tasks/<id>/services/packetcreator \
-    --copy-from <worktree>/mosip-packet-creator/src/main/resources/dockersupport/centralized/mosip-packet-creator \
-    --ready-url http://localhost:8080/v1/packetcreator/swagger-ui.html -- java -jar <packetcreator jar> \
-    --spring.config.location=file:./config/application.properties
-python -m adlc service stop --name packetcreator
+# a server the run needs, up before the run and down after it
+python -m adlc service start --name <service> --cwd .adlc-work/tasks/<id>/services/<service> \
+    --ready-url http://localhost:8080/health -- <start command>
+python -m adlc service stop --name <service>
 ```
 
 **Where run reports go.** TestRig writes `testng-report/` in the folder it runs from, which is the task worktree's
@@ -2076,8 +2142,8 @@ never does; generic is for any other AI tool plus git hooks.
 
 ```bash
 # Preferred: one script (deps + tests + tool check + adapter)
-scripts\setup.bat cursor D:\work\mosip          # Windows
-./scripts/setup.sh claude ~/work/mosip          # Linux / macOS / Git Bash
+scripts\setup.bat cursor D:\work\modules        # Windows
+./scripts/setup.sh claude ~/work/modules        # Linux / macOS / Git Bash
 ./scripts/setup.sh generic /path/to/module-repo
 
 # The same steps by hand
@@ -2103,7 +2169,7 @@ dependency-upgrade):
 Start this in **Cursor or Claude Code**, not with a terminal command ([How you start it](#how-you-start-it-cursor-claude-or-terminal)).
 
 1. **Model:** from the module checkout, `adlc models` shows `opus` for every state. Change one before the task with `adlc models set --state IMPLEMENTATION --model sonnet`. See [Set the model for each stage](#set-the-model-for-each-stage).
-2. **Ask:** "fix MOSIP-12345", "add API tests for story X", "upgrade kernel-core to 1.3.0".
+2. **Ask:** "fix PROJ-123", "add API tests for story X", "upgrade a dependency to 1.3.0".
 3. **Intake:** the orchestrator checks tools, classifies the task, creates `.adlc-work/tasks/<id>/task-manifest.json` and starts the usage marks.
 4. **Questions:** it asks for anything ambiguous and for the **upstream base branch**.
 5. **Design** (feature, migration): you approve material design choices.
@@ -2141,14 +2207,7 @@ Then the `module-onboarder` agent (or you):
 After that, any task type works for the module. Copying `.adlc/` into the module repository is a
 separate task with its own branch and PR.
 
-**Tried on modules it had never seen (2026-10-29, read-only):**
-
-| Module | Found | Draft profile |
-|---|---|---|
-| keymanager | parent `kernel/pom.xml`, Java 21, JaCoCo attached, 3 Maven modules, 18 MockMvc tests, AGENTS.md | prefix `KeyManager_`, 37/37 IDs match, baseline 0 findings |
-| resident-services | JaCoCo present but the parent surefire `argLine` drops `${argLine}` (coverage likely not attaching), 1 YAML that does not parse, 12 unwired YAML | 1,216 cases |
-| id-repository | 7 Maven modules, AGENTS.md, 7 unwired YAML | 792 cases |
-| pre-registration (control) | matches the hand-written profile: prefix, ID pattern, the same 3 ignored YAML | 6 DEP-001 until `extra_id_fields_by_class` is filled, as in the hand-written profile |
+Discovery writes a draft profile from the module's own build and tests. The owner reviews that draft before it is committed.
 
 ---
 
@@ -2160,7 +2219,7 @@ adlc/
 ├── core/
 │   ├── principles.md            39 rules (18 from the SDET pilot, 21 for the full SDLC)
 │   ├── workflow.yaml            the state machine, guards, forced escalation, linked changes
-│   ├── workflows/               feature · bug-fix · bug-fix-fast · refactor · dependency-upgrade · database-migration · incident · release · test-automation · module-onboarding · documentation · dev-tooling · service-consolidation
+│   ├── workflows/               feature · bug-fix · bug-fix-fast · refactor · dependency-upgrade · database-migration · incident · release · test-automation · module-onboarding · documentation · dev-tooling · service-consolidation · test-case-run
 │   ├── models.yaml              default model for every state (top / opus); a module overrides one state in its own .adlc/models.yaml
 │   ├── dependency-policy.yaml   removed symbols and end-of-life majors (`adlc practice`)
 │   ├── principles.summary.md    the short form read after INTAKE
@@ -2196,11 +2255,11 @@ adlc/
 
 | | PILOT-001 (SDET Architect Assistant) | PILOT-002 (this agent) |
 |---|---|---|
-| Task | test automation, MOSIP-17633 | bug fix, MOSIP-38854 (NPE in `NotificationService`) |
-| Result | [#1088](https://github.com/mosip/pre-registration/pull/1088): 6 TestRig cases, 0 new breaks, bug MOSIP-45714 filed | [#1089](https://github.com/mosip/pre-registration/pull/1089): reproduction 5 tests failing on develop; full suite base 280 / branch 290 with 0 new breaks; diff coverage 100%; 4 component tests |
+| Task | test automation | bug fix |
+| Result | system cases added, 0 new breaks, a pre-existing bug filed | reproduction failed on the base; the full suite had 0 new breaks; diff coverage 100% |
 | Rules it produced | fork model, full suite before commit, single-use approvals, review-comment handling, bug evidence, missing-tool guidance, linked changes | PR watching, diff coverage, component tests when system tests can't run, usage per stage and step |
 
-**What the 0.8.0 tasks taught** (MOSIP-45750 Java 21 → 25 upgrade, KM-COV-001 keymanager coverage matrices):
+**What the 0.8.0 tasks taught** (a Java upgrade and a coverage-matrix task):
 
 | Seen | Cost | Now |
 |---|---|---|
@@ -2215,7 +2274,7 @@ adlc/
 **PILOT-002 lessons:**
 - **Independent reviews paid off.** They found two real behaviour gaps the tests did not:
   - a request's own name was being dropped;
-  - the pre-registration-id fallback could not be reached over HTTP.
+  - a fallback path could not be reached over HTTP.
 - **API-level tests found what unit tests could not reach.**
 - **Token cost** (first stretch, before the PR follow-ups):
   - each review round cost about 3M total tokens;

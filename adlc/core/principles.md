@@ -65,8 +65,10 @@ records decisions the team has already made and paid for.
 
 ## Added for the full SDLC
 
-19. **Single orchestrator, templated paths.** Every task type (feature, bug-fix, refactor, dependency-upgrade,
-    database-migration, incident, release, test-automation) walks a projection of the one state machine
+19. **Single orchestrator, templated paths.** Every task type (feature, bug-fix, bug-fix-fast, refactor, dependency-upgrade,
+    database-migration, incident, release, test-automation, module-onboarding, documentation, dev-tooling,
+    service-consolidation, story-development, functional-issue-fix, security-issue-fix, performance-issue-fix,
+    test-case-development, test-case-run) walks a projection of the one state machine
     (`core/workflows/`). No agent runs its own workflow.
 20. **Independent test oracle.** For a feature or bug fix, tests are designed from the acceptance criteria and the
     approved design **before** the implementation exists, by the SDET specialist, and reviewed against the ACs.

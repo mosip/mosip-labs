@@ -50,7 +50,7 @@ def workflow_hash(task_type: str | None) -> str:
     """Hash of the state machine plus this task type's template. The pin is this value at task start."""
     digest = hashlib.sha256()
     digest.update(manifest.WORKFLOW.read_bytes())
-    template = manifest.TEMPLATES / f"{task_type or manifest.DEFAULT_TYPE}.yaml"
+    template = manifest.TEMPLATES / f"{manifest.canonical_type(task_type) or manifest.DEFAULT_TYPE}.yaml"
     if template.is_file():
         digest.update(template.read_bytes())
     return digest.hexdigest()

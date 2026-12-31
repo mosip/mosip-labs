@@ -27,6 +27,7 @@ Development (any repository)
   python -m adlc skill-surface     # harness load, rule-id overlap, instruction scan, skill lift (lift does not gate)
   python -m adlc manifest      <m> --next                   # every legal move, each precondition with its state
   python -m adlc status        [<id>]                       # state, repair attempts left, legal moves, open approvals
+  python -m adlc path skip     --state KNOWLEDGE_UPDATE --approver <person> --reason <why>   # optional state, at INTAKE only
   python -m adlc ui            [--port 8765]                # optional screen; Cursor and Claude do not need it
   python -m adlc review record --review <name> --result <PASS|PASS_WITH_LIMITATIONS|FINDINGS|WAIVED> --reviewer <ctx> [--id <id>]
   python -m adlc approval add  --for <action> --approver <person> --reason <r> --scope <s> [--exception --gate <g>] [--follow-up <key>]
@@ -391,6 +392,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--heading")
     p.add_argument("--to", dest="rewind_to")
     p.add_argument("--note", default="")
+    p = sub.add_parser("path", help="skip an optional state at INTAKE")
+    p.add_argument("action", choices=["skip"])
+    task_arg(p)
+    p.add_argument("--state", required=True)
+    p.add_argument("--approver", required=True)
+    p.add_argument("--reason", required=True)
     p = sub.add_parser("status", help="state, repair attempts left, legal moves, open approvals")
     p.add_argument("status_task", nargs="?", help="task id or manifest path; default: the active task")
     task_arg(p)                           # B161: `status --id X` / `--manifest m` work like every other task command
@@ -846,6 +853,8 @@ def main(argv: list[str] | None = None) -> int:
                     res = Result.not_run(a.cmd, "no task manifest: pass --id, or activate a task")
             elif a.cmd == "status":
                 res = records.status(path, closed)
+            elif a.cmd == "path":
+                res = records.skip_state(path, a.state, a.approver, a.reason)
             elif a.cmd == "decide":
                 from . import decide
                 res = decide.run(path, a.decision_file, a.decide_apply)

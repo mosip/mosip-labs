@@ -770,9 +770,15 @@
         "documentation",
         "dev-tooling",
         "bug-fix-fast",
-        "service-consolidation"
+        "service-consolidation",
+        "story-development",
+        "functional-issue-fix",
+        "security-issue-fix",
+        "performance-issue-fix",
+        "test-case-development",
+        "test-case-run"
       ],
-      "description": "selects core/workflows/<task_type>.yaml; absent = test-automation (SDET assistant manifests)"
+      "description": "selects core/workflows/<task_type>.yaml, or the template an alias walks; absent = test-automation (SDET assistant manifests)"
     },
     "risk_tier": {
       "enum": [
@@ -1268,6 +1274,20 @@
             "type": "string",
             "description": "the person who accepted it (limitation add --by); a review may then be PASS_WITH_LIMITATIONS"
           }
+        }
+      }
+    },
+    "skipped_states": {
+      "type": "array",
+      "description": "Optional states the person skipped at INTAKE. Only KNOWLEDGE_UPDATE can be skipped, and only when this template does not require a gate that state owns.",
+      "items": {
+        "type": "object",
+        "required": ["state", "approver", "reason", "timestamp"],
+        "properties": {
+          "state": {"type": "string"},
+          "approver": {"type": "string"},
+          "reason": {"type": "string"},
+          "timestamp": {"type": "string"}
         }
       }
     }

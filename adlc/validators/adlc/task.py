@@ -47,6 +47,8 @@ KNOWN_TYPES = (
     "feature", "bug-fix", "refactor", "dependency-upgrade", "database-migration",
     "incident", "release", "test-automation", "module-onboarding", "documentation",
     "dev-tooling", "bug-fix-fast", "service-consolidation",
+    "story-development", "functional-issue-fix", "security-issue-fix", "performance-issue-fix",
+    "test-case-development", "test-case-run",
 )
 
 
@@ -64,7 +66,7 @@ def skeleton(task_id: str, task_type: str) -> dict:
         "task_id": task_id,
         "adlc_version": version.current(),
         "task_type": task_type,
-        "risk_tier": tpl.get("risk_tier") or "L2",
+        "risk_tier": "L3" if task_type == "security-issue-fix" else (tpl.get("risk_tier") or "L2"),
         "outcome": "IN_PROGRESS",
         "current_state": "INTAKE",
         "initial_state": "INTAKE",

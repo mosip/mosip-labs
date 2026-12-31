@@ -61,6 +61,14 @@ SCHEMA = CORE / "templates" / "task-manifest.schema.json"
 APPROVAL_FIELDS = ("approver", "reason", "scope", "timestamp")
 TIERS = ["L0", "L1", "L2", "L3"]
 DEFAULT_TYPE = "test-automation"     # manifests from the SDET assistant era carry no task_type
+# Names a person uses for work that already has a template. The manifest keeps the name they chose.
+TYPE_ALIASES = {
+    "story-development": "feature",
+    "functional-issue-fix": "bug-fix",
+    "security-issue-fix": "bug-fix",
+    "performance-issue-fix": "bug-fix",
+    "test-case-development": "test-automation",
+}
 NEVER_WAIVABLE = {"secrets", "requirement_clarity", "requirement_fit"}
 # B105: what `task new --inherit` may carry from another task. A person's base-branch and worktree choice hold for a
 # task in the same checkout; a gate, budget or tracker decision was made for the other task's work and does not.
@@ -125,8 +133,44 @@ def load_workflow(path: Path = WORKFLOW) -> dict:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
+OPTIONAL_SKIP = frozenset({"KNOWLEDGE_UPDATE"})
+
+
+def skipped_states(doc: dict) -> set[str]:
+    """States the person skipped at intake. A row without a person and a reason is ignored."""
+    out = set()
+    for row in doc.get("skipped_states") or []:
+        if isinstance(row, dict) and row.get("state") and row.get("approver") and row.get("reason") and row.get("timestamp"):
+            state = str(row["state"])
+            if not skip_refusal(doc, state):
+                out.add(state)
+    return out
+
+
+def skip_refusal(doc: dict, state: str) -> str:
+    """Why this state cannot be skipped, or empty when the skip is allowed."""
+    tpl = load_template(doc.get("task_type")) or {}
+    path = tpl.get("path") or []
+    if state not in path:
+        return f"{state} is not on the {doc.get('task_type') or DEFAULT_TYPE} path"
+    if state not in OPTIONAL_SKIP:
+        return f"{state} stays on the path; only {', '.join(sorted(OPTIONAL_SKIP))} can be skipped"
+    owned = {name for name, owner in gate_states().items() if owner == state}
+    required = owned & set(tpl.get("required_gates") or [])
+    if required:
+        return f"{state} owns required gate {', '.join(sorted(required))}"
+    return ""
+
+
+def canonical_type(task_type: str | None) -> str:
+    """The template a task type walks. An alias keeps its own name on the manifest. A missing type stays missing."""
+    if not task_type:
+        return ""
+    return TYPE_ALIASES.get(task_type, task_type)
+
+
 def load_template(task_type: str | None) -> dict | None:
-    p = TEMPLATES / f"{task_type or DEFAULT_TYPE}.yaml"
+    p = TEMPLATES / f"{canonical_type(task_type) or DEFAULT_TYPE}.yaml"
     return yaml.safe_load(p.read_text(encoding="utf-8")) if p.is_file() else None
 
 
@@ -152,8 +196,9 @@ class Ctx:
         self.wf = load_workflow()
         self.tpl = load_template(doc.get("task_type")) or {}
         self.order = list(self.wf["states"])
-        self.path = self.tpl.get("path") or self.order
         self.gate_state = gate_states()
+        skipped = skipped_states(doc)
+        self.path = [state for state in (self.tpl.get("path") or self.order) if state not in skipped]
 
     def idx(self, s: str) -> int:
         return self.order.index(s) if s in self.order else -1
@@ -319,11 +364,18 @@ def _semantic(doc: dict, res: Result) -> None:
     elif doc.get("risk_tier") in TIERS and TIERS.index(doc["risk_tier"]) < TIERS.index(ctx.tpl.get("risk_tier", "L0")):
         res.add("MAN-013", BLOCK, f"risk_tier {doc['risk_tier']} is below the {res.inputs['task_type']} template's "
                                   f"{ctx.tpl['risk_tier']} (a tier can be raised, never lowered)")
+    elif doc.get("task_type") == "security-issue-fix" and doc.get("risk_tier") in TIERS and TIERS.index(doc["risk_tier"]) < TIERS.index("L3"):
+        res.add("MAN-013", BLOCK, "risk_tier for security-issue-fix is below L3 (a tier can be raised, never lowered)")
     cur = doc.get("current_state")
     if cur not in set(ctx.wf["states"]) | set(ctx.wf["special_states"]):
         res.add("MAN-002", BLOCK, f"unknown current_state {cur!r}")
     elif cur in ctx.wf["states"] and cur not in ctx.path:
         res.add("MAN-002", BLOCK, f"current_state {cur} is not on the {res.inputs['task_type']} path")
+    for row in doc.get("skipped_states") or []:
+        state = row.get("state") if isinstance(row, dict) else ""
+        why = skip_refusal(doc, str(state or ""))
+        if why or not (isinstance(row, dict) and row.get("approver") and row.get("reason") and row.get("timestamp")):
+            res.add("MAN-002", BLOCK, why or "a skipped state needs the person, the reason, and the time")
     rep = doc.get("repair", {})
     hist = rep.get("attempt_history", [])
     for key, track in (("attempt_count", "sdet"), ("dev_attempt_count", "dev")):
@@ -976,7 +1028,7 @@ def transition(manifest_path: str, to_state: str) -> Result:
     _own_gates_on_exit(ctx, src, to_state, guards, res)
     if src == "SYSTEM_TEST_EXECUTION" and to_state == "FAILURE_TRIAGE" and _gate(doc, "full_regression") == "PASS":
         res.add("TRN-005", BLOCK, "full_regression is PASS (no PASS->FAIL): there is nothing to triage",
-                remediation="move to QUALITY_GATE; record a real failure (full_regression FAIL) before triage")
+                remediation="continue on the path; record a real failure (full_regression FAIL) before triage")
     if _regression_fix_needed(doc, src, to_state) and not _open_approval(doc, "regression_fix"):
         res.add("TRN-006", BLOCK, "full_regression found new breaks: ask the user once whether to fix them or raise a bug "
                 "and defer", remediation="adlc regression-decision --manifest <m> --fix --approver <who> --reason <why>,"
